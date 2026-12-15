@@ -4,13 +4,25 @@
 
 ## 실행
 
+최초 설치 때 모델을 패킹하고 `qalt.json`을 설정한 다음 `./build_spark.sh`로 빌드한다. 설정 예시는 [qalt.spark.example.json](../qalt.spark.example.json)에 있다. 빌드한 GX10에서는 아래 한 줄로 시작한다.
+
 ```bash
-cd ~/work2/qalt-spark
-./build_spark.sh
-./qalt-spark.sh server-fast --port 8089 --snapshot-namespace spark-decode-v1
+~/work2/qalt-spark/qalt-start.sh
 ```
 
-동시에 서버 하나만 실행한다. 이 명령은 설정 파일의 주소를 사용한다. 직전 [프리필 최적화 버전](SPARK_PREFILL.md)의 경로로 돌아가려면 `server-fast` 대신 `server-prefill`을 사용한다. 자동 스냅샷은 빌드에 따라 구분한다. 기존 파일을 보관하려면 서로 다른 네임스페이스를 쓴다.
+Mac에서 SSH 별칭이 `gx10`이면 `ssh gx10 '~/work2/qalt-spark/qalt-start.sh'`로 실행할 수 있다. `gx10-llm.sh`에 연결한 Mac에서는 `gx10-coder` 폴더에서 다음 명령을 쓴다.
+
+```bash
+./llm/qalt-start.sh             # 실행
+./llm/qalt-start.sh status      # 현재 상태
+./llm/qalt-start.sh -- --dry-run  # 서버 실행 옵션 확인
+```
+
+[실행 스크립트](../qalt-start.sh)는 서버를 백그라운드로 시작하고 준비 상태를 확인한다. 이미 실행 중인 서버는 재시작하지 않는다. `standby`에서는 첫 요청에 모델이 다시 로드된다. 다른 GPU 서비스는 자동으로 종료하지 않는다.
+
+스크립트는 `server-fast`로 프리필·디코드 최적화를 켜고 1214 IQ2_XXS, `fast`, 1,048,576토큰, 자동 로드, 20분 유휴 해제, 스냅샷 이름 `spark-decode-v1`을 지정한다. GPU·RAM 예산과 Prompt Lookup 설정은 `qalt.json`에서 읽는다. 새 프로세스의 로그와 PID는 저장소 아래 `logs/qalt-ds1214.log`와 `logs/qalt-ds1214.pid`에 기록한다.
+
+기존 GX10처럼 `0.0.0.0:8089`에 인증 없이 연결을 받으므로 신뢰하는 네트워크에서만 사용한다. 로컬 연결만 허용하려면 `./qalt-spark.sh server-fast --host 127.0.0.1 --port 8089 --snapshot-namespace spark-decode-v1`로 시작한다. 직전 [프리필 최적화 버전](SPARK_PREFILL.md)의 경로로 돌아가려면 `server-fast` 대신 `server-prefill`을 사용한다.
 
 ## 전체 모델에서 측정한 결과
 

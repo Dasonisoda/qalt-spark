@@ -19,6 +19,7 @@
 !/qalt.cmd
 !/qalt-*.cmd
 !/qalt-spark.sh
+!/qalt-start.sh
 !/qalt-tray.vbs
 !/qalt.example.json
 !/qalt.spark.example.json

@@ -12,6 +12,8 @@
 
 # QALT
 
+> **DGX Spark / ASUS GX10** users with a built engine and a packed DeepSeek 1214 model can start the optimized server with `./qalt-start.sh`. See [launch options and decode results](docs/SPARK_DECODE.md) and [prefill benchmarks](docs/SPARK_PREFILL.md).
+
 Run a **223 GB MoE model on one 24 GB laptop GPU**. With 64 GB of RAM and two NVMe drives, DeepSeek-V4.1-Flash-1214 reached **58.05 tok/s** on math and **682.5 tok/s** on 4K prefill. When the idle timer expires, QALT unloads the model, returns to **0 MiB of VRAM** and keeps the local API listening.
 
 [Quick start](#quick-start) · [Benchmarks](#benchmarks) · [Hardware](#what-runs-on-your-hardware) · [Connect agents](#connect-agents--tools)

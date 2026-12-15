@@ -1,5 +1,7 @@
 # QALT-Spark (NVIDIA DGX Spark / GB10 `sm_121a` Linux aarch64 Port)
 
+For a built and configured DeepSeek 1214 installation, run `./qalt-start.sh` to launch the optimized API in the background on port 8089. Check it with `./qalt-start.sh status`. See the [decode report](docs/SPARK_DECODE.md) and [prefill report](docs/SPARK_PREFILL.md) for the current settings and measurements.
+
 Fork/port of [`kea9997/QALT`](https://github.com/kea9997/QALT) optimized for **NVIDIA Grace Blackwell GB10 (DGX Spark / ASUS Ascent GX10)** — `aarch64`, `sm_121a`, CUDA 13.0, **128 GB unified memory** (121 GiB Linux usable), single NVMe.
 
 ## Key Porting Changes
