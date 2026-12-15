@@ -495,6 +495,7 @@ body[data-state=prefilling] #state { color:var(--cyan); background:#0a2834 }
   <div class="tools">
     <select id="effort" aria-label="추론 깊이" data-en-aria-label="Reasoning depth"><option value="none" data-en="Reasoning off">추론: 끄기</option><option value="low" selected data-en="Reasoning low">추론: 낮음</option><option value="high" data-en="Reasoning high">추론: 높음</option></select>
     <select id="temp" aria-label="샘플링 온도" data-en-aria-label="Temperature"><option value="0" data-en="Temp 0.0">온도 0.0</option><option value=".3" data-en="Temp 0.3">온도 0.3</option><option value=".6" data-en="Temp 0.6">온도 0.6</option><option value="1" data-en="Temp 1.0">온도 1.0</option></select>
+    <select id="maxTok" aria-label="최대 출력 토큰" data-en-aria-label="Max output tokens"><option value="2048" data-en="Max 2K">최대 2K</option><option value="4096" data-en="Max 4K">최대 4K</option><option value="8192" selected data-en="Max 8K">최대 8K</option><option value="16384" data-en="Max 16K">최대 16K</option><option value="32768" data-en="Max 32K">최대 32K</option></select>
     <button id="sysBtn" aria-label="시스템 프롬프트" data-en-aria-label="System prompt" title="시스템 프롬프트" data-en-title="System prompt" aria-controls="system" aria-expanded="false"><svg><use href="#doc"/></svg><span><span data-en="System prompt">시스템 프롬프트</span></span></button>
     <button id="clear" disabled title="웹 대화만 새로 시작" data-en-title="Start a new web chat only"><svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg><span data-en="New chat">새 대화</span></button>
     <button id="toggle" title="대시보드 패널" data-en-title="Dashboard panel" aria-label="대시보드 패널" data-en-aria-label="Dashboard panel" aria-controls="panel" aria-expanded="true"><svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M10 4v16"/></svg></button>
@@ -1247,7 +1248,7 @@ async function send() {
       // The server also accepts X-5090v24-Client from older consoles.
       method:'POST',headers:{'Content-Type':'application/json','X-QALT-Client':'web'},
       body:JSON.stringify({model,messages:history,stream:true,stream_options:{include_usage:true},
-        reasoning_effort:$('effort').value,temperature:Number($('temp').value),max_tokens:2048}),
+        reasoning_effort:$('effort').value,temperature:Number($('temp').value),max_tokens:Number($('maxTok').value)}),
       signal:controller.signal
     });
     if (!response.ok) {
