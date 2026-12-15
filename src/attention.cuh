@@ -59,7 +59,10 @@ struct alignas(16) State {
     float h[4*D],x[D],tmp[D],ff[D],qr[1280],q[64*HD],oa[8192],o[64*HD];
     float indexQ[32][128],indexWeights[32];
     float c[HD],g[HD],key[HD],taps[3*D];
-    float egx[6144],egkv[5*D],head[V],freq[2][32];
+    float egx[6144],egkv[5*D];
+    // The output head is dead until all sparse attention layers finish.
+    union {float head[V]; int selectedBlocks[KEEP_BLOCKS];};
+    float freq[2][32];
     int winner;
     Mix a,b;
     Byte embed[3520],eg[24*144];
@@ -326,7 +329,10 @@ __global__ void indexRound(float* p,const float* freq,int pos,int stride=0,int s
     float s=exp2f(ceilf(log2f(fmaxf(peak/6.f,1.17549435e-38f))));
     p[i]=round4(v/s)*s;
 }
-__global__ void indexScores(const State* d,Timeline* kv,int src,int count,const Byte* mask){
+__device__ __forceinline__ int sourceRow(int r,const int* groups){
+    return groups?groups[r/BLOCK_KEYS]*BLOCK_KEYS+r%BLOCK_KEYS:r;
+}
+__global__ void indexScores(const State* d,Timeline* kv,int src,int count,const Byte* mask,const int* groups=nullptr){
     int r=blockIdx.x*4+threadIdx.x/32,lane=threadIdx.x%32;
     if(r>=count)return;
     if(mask&&!mask[r/BLOCK_KEYS]){
@@ -335,7 +341,7 @@ __global__ void indexScores(const State* d,Timeline* kv,int src,int count,const 
     }
     float key[4],score=0;
     #pragma unroll
-    for(int j=0;j<4;j++)key[j]=kv->banks.indexKeys[src][r].x[lane+j*32];
+    for(int j=0;j<4;j++)key[j]=kv->banks.indexKeys[src][sourceRow(r,groups)].x[lane+j*32];
     for(int h=0;h<32;h++){
         float dot=0;
         #pragma unroll
@@ -360,7 +366,8 @@ __device__ __forceinline__ unsigned scoreKey(float x){
 // the earliest threshold ties, then emits all winners in temporal order.
 // A single CTA avoids any device-wide scratch or host synchronization.
 __global__ void indexSelect(const float* scores,int count,int* rows,Byte* blocks=nullptr,
-                            int stride=0,int pos=0,int ratio=1,Timeline* kv=nullptr){
+                            int stride=0,int pos=0,int ratio=1,Timeline* kv=nullptr,
+                            int wanted=TOP,const int* groups=nullptr){
     if(stride){
         pos+=blockIdx.x;
         count=(pos+1)/ratio;
@@ -377,7 +384,7 @@ __global__ void indexSelect(const float* scores,int count,int* rows,Byte* blocks
     __shared__ int bins[256],need,base,eq[16],gt[16];
     __shared__ unsigned prefix;
     int i=threadIdx.x,lane=i%32,warp=i/32;
-    if(!i){need=blocks?KEEP_BLOCKS:TOP;prefix=0;base=0;}
+    if(!i){need=blocks?KEEP_BLOCKS:wanted;prefix=0;base=0;}
     unsigned mask=0;
     for(int shift=24;shift>=0;shift-=8){
         if(i<256)bins[i]=0;
@@ -411,7 +418,7 @@ __global__ void indexSelect(const float* scores,int count,int* rows,Byte* blocks
         bool keep=key>prefix||(key==prefix&&e<need);
         if(j<count){
             if(blocks)blocks[j]=keep;
-            else if(keep)rows[base+g+min(e,need)]=j;
+            else if(keep)rows[base+g+min(e,need)]=sourceRow(j,groups);
         }
         int left=need,offset=base;
         if(i==511){
@@ -423,8 +430,34 @@ __global__ void indexSelect(const float* scores,int count,int* rows,Byte* blocks
         __syncthreads();
     }
 }
-inline void selectRows(State* d,Timeline* kv,int l,int src,int pos,int count,cudaStream_t s){
+__global__ void gatherScores(const float* scores,float* compact,const int* groups,int n){
+    int r=blockIdx.x*blockDim.x+threadIdx.x;
+    if(r<n)compact[r]=scores[sourceRow(r,groups)];
+}
+inline void selectRows(State* d,Timeline* kv,int l,int src,int pos,int count,cudaStream_t s,
+                       int* compactGroups=nullptr){
     bool sparse=count>KEEP_BLOCKS*BLOCK_KEYS;
+    if(sparse&&compactGroups){
+        // A global top-512 key belongs to one of the 512 highest block
+        // maxima (ties keep the earliest ID). Keep 2048, including the
+        // forced final block, in temporal order. Only the last can be short.
+        static_assert(KEEP_BLOCKS>TOP&&KEEP_BLOCKS*BLOCK_KEYS<=CTX/BLOCK_KEYS);
+        int used=KEEP_BLOCKS*BLOCK_KEYS-(BLOCK_KEYS-count%BLOCK_KEYS)%BLOCK_KEYS;
+        const float* scores=kv->indexScores;
+        if(l<=20){
+            indexScores<<<(count+3)/4,128,0,s>>>(d,kv,src,count,nullptr);
+            int n=(count+BLOCK_KEYS-1)/BLOCK_KEYS;
+            blockMax<<<(n+255)/256,256,0,s>>>(kv,count);
+            indexSelect<<<1,512,0,s>>>(kv->blockScores,n,compactGroups,nullptr,0,0,1,nullptr,KEEP_BLOCKS);
+            gatherScores<<<(used+255)/256,256,0,s>>>(scores,kv->blockScores,compactGroups,used);
+            scores=kv->blockScores;
+        }else{
+            // Layer 20 already published the block IDs for this query.
+            indexScores<<<(used+3)/4,128,0,s>>>(d,kv,src,used,nullptr,compactGroups);
+        }
+        indexSelect<<<1,512,0,s>>>(scores,used,kv->selected[pos%CHUNK],nullptr,0,0,1,nullptr,TOP,compactGroups);
+        return;
+    }
     auto mask=kv->candidates[pos%CHUNK];
     indexScores<<<(count+3)/4,128,0,s>>>(d,kv,src,count,l>20&&sparse?mask:nullptr);
     if(l==20&&sparse){
@@ -488,8 +521,16 @@ __global__ void attend(State* t,const AttentionScratch* a,int count,int pos=0,in
     for(int r=0;r<count;++r)acc=fmaf(a->scores[h][r],a->rows[r][i],acc);
     t->o[h*HD+i]=acc*a->inv[h];
 }
+}
+#include "decode_attention.cuh"
+namespace tc {
 inline void decodeAttention(State* t,Timeline* kv,int pos,int l,int src,int n,int nc,
                             const float* sink,AttentionScratch* a,cudaStream_t stream,int rows=1){
+    static const bool sparkAttn=qalt_os::env_str("TC_SPARK_ATTN")=="1";
+    if(sparkAttn){
+        decodeAttentionSpark(t,kv,pos,l,src,n,nc,sink,a,stream,rows);
+        return;
+    }
     if(rows>1){
         int last=pos+rows;
         int width=std::min(W,last)+(l<2?0:std::min(TOP,last/(l<20?2:1)));

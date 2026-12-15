@@ -1868,6 +1868,10 @@ def options(argv=None, config=None):
     p.add_argument("--spark-index", action="store_true", help="size prefill index tiles by live context")
     p.add_argument("--spark-index-tile", action="store_true", help="reuse index keys across prefill queries")
     p.add_argument("--spark-read-ahead", action="store_true", help="stage the next chunk's Engram rows during CED prefill")
+    p.add_argument("--spark-router", action="store_true", help="pack F32 routers when exactly representable in BF16")
+    p.add_argument("--spark-q5", action="store_true", help="use specialized Q5_K projections")
+    p.add_argument("--spark-compact-index", action="store_true", help="restrict long-context scoring to selected key blocks")
+    p.add_argument("--spark-attn", action="store_true", help="use GB10 decode attention kernels")
     p.add_argument("--auto-snapshot", action=argparse.BooleanOptionalAction, default=False)
     p.add_argument("--snapshot-namespace", default=os.getenv("QALT_SNAPSHOT_NAMESPACE"), help="isolated subdirectory for test servers")
     p.add_argument("--exit-on-stdin-eof", action="store_true", help="for managed subprocesses")
@@ -1916,7 +1920,8 @@ def options(argv=None, config=None):
     if a.prefill_zero_ssd and (not a.layer_prefill or a.preset == "exact"):
         p.error("--prefill-zero-ssd requires dynamic layer prefill")
     env = dict(TC_ROOMY="1", TC_RAM_MIB=str(40960 if a.tc_prefill else HOST_MIB), TC_LFU="1", TC_PREFILL="8")
-    for flag in ("spark_encoder_cache", "spark_fill_empty", "spark_index", "spark_index_tile", "spark_read_ahead"):
+    for flag in ("spark_encoder_cache", "spark_fill_empty", "spark_index", "spark_index_tile", "spark_read_ahead",
+                 "spark_router", "spark_q5", "spark_compact_index", "spark_attn"):
         if getattr(a, flag):
             env["TC_" + flag.upper()] = "1"
     # Engine.__init__ clears inherited TC_* variables. Forward only explicitly

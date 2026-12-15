@@ -92,6 +92,7 @@ struct Decoder {
     // change on every call and stay outside these width- and precision-specific graphs.
     GraphSegment prefix[2][B][L],suffix[2][B][L];
     bool graphs=qalt_os::env_has("TC_GRAPHS");
+    const bool compactIndex=qalt_os::env_str("TC_SPARK_COMPACT_INDEX")=="1";
     EngramReads lookups;
     std::unique_ptr<Arena> nextEngram;
     std::ofstream trace;
@@ -441,7 +442,8 @@ struct Decoder {
                 projectBF16(b.iw,q->x,q->indexWeights,D,32,n);
                 indexRound<<<dim3(32,n),128,0,s>>>(q->indexQ[0],freq,at+first,stride);
                 for(int i=first;i<rows;i++)
-                    selectRows(d+i,timeline,l,src,at+i,(at+i+1)/ratio,s);
+                    selectRows(d+i,timeline,l,src,at+i,(at+i+1)/ratio,s,
+                               compactIndex?d[i].selectedBlocks:nullptr);
             }
         }
         decodeAttention(d,timeline,at,l,src,std::min(W,at+1),l<2?0:(at+1)/(l<20?2:1),

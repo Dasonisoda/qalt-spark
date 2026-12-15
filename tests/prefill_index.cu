@@ -451,6 +451,60 @@ void runPipelineParitySuite(cudaStream_t s) {
     std::printf("[PASS] End-to-end pipeline parity (l=2, l=20+blocks/candidates, l=24 masked) exact\n");
 }
 
+// Decode shares the same stable radix selector. Compare selected key IDs
+// before and after compacting the 2,048 winning blocks, including partial tails.
+__global__ void testKeys(IndexKey* keys,int n) {
+    int i=blockIdx.x*blockDim.x+threadIdx.x;
+    if(i>=n*128)return;
+    unsigned u=unsigned(i)*2654435761u;
+    u^=u>>15;
+    keys[i/128].x[i%128]=float(int(u%23)-11)*.125f;
+}
+void testDecodeIndex(cudaStream_t s,bool bench) {
+    Arena table(size_t(CTX)*sizeof(IndexKey)), header(sizeof(Timeline)), state(sizeof(State));
+    auto kv=reinterpret_cast<Timeline*>(header.ptr);
+    auto d=reinterpret_cast<State*>(state.ptr);
+    auto keys=reinterpret_cast<IndexKey*>(table.ptr);
+    Banks bank{};
+    for(auto& p:bank.indexKeys)p=keys;
+    check(cudaMemcpy(&kv->banks,&bank,sizeof(bank),cudaMemcpyHostToDevice));
+    testKeys<<<CTX/2,256,0,s>>>(keys,CTX);
+    check(cudaMemsetAsync(d,0,sizeof(State),s));
+    cudaEvent_t a,b;
+    check(cudaEventCreate(&a));check(cudaEventCreate(&b));
+    for(bool tied:{true,false}){
+        if(!tied){
+            check(cudaMemcpyAsync(d->indexQ,keys,sizeof(d->indexQ),cudaMemcpyDeviceToDevice,s));
+            check(cudaMemcpyAsync(d->indexWeights,keys+32,sizeof(d->indexWeights),cudaMemcpyDeviceToDevice,s));
+        }
+        for(int n:{16384,16385,16391,16392,32769,184118,CTX}){
+            int pos=n-1;
+            auto run=[&](int l,bool fast){
+                selectRows(d,kv,l,3,pos,n,s,fast?d->selectedBlocks:nullptr);
+            };
+            int ids[2][2][TOP];
+            for(int f=0;f<2;f++)for(int i=0;i<2;i++){
+                run(20+4*i,f);
+                check(cudaMemcpyAsync(ids[f][i],kv->selected[pos%CHUNK],TOP*sizeof(int),cudaMemcpyDeviceToHost,s));
+            }
+            check(cudaStreamSynchronize(s));
+            require(!std::memcmp(ids[0],ids[1],sizeof(ids[0])),"compact index changed selected rows");
+            if(bench&&!tied&&n>=32769){
+                for(int f=0;f<2;f++){
+                    check(cudaEventRecord(a,s));
+                    for(int i=0;i<8;i++)for(int l=20;l<=36;l+=4)run(l,f);
+                    check(cudaEventRecord(b,s));check(cudaEventSynchronize(b));
+                    float ms;
+                    check(cudaEventElapsedTime(&ms,a,b));
+                    std::printf("decode index keys=%d compact=%d layers 20..36 %.3f ms\n",n,f,ms/8);
+                }
+            }
+        }
+    }
+    check(cudaEventDestroy(a));check(cudaEventDestroy(b));
+    std::puts("[PASS] compact decode index 16K through 1M, ties and partial blocks");
+}
+
 void runBenchmark(cudaStream_t s) {
     constexpr int maxKeys = 165888;
     constexpr int benchZ = 512;
@@ -544,6 +598,7 @@ int main(int argc, char** argv) try {
     check(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking));
     runScoreParitySuite(s);
     runPipelineParitySuite(s);
+    testDecodeIndex(s,doBench);
     if (doBench) runBenchmark(s);
     check(cudaStreamDestroy(s));
 

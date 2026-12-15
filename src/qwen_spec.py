@@ -1,7 +1,11 @@
 """Per-turn suffix lookup and speculative sampling for Qwen."""
 from collections import deque
 import ctypes as c
+import os
 import numpy as np
+
+_PARTIAL_TOP_P = os.environ.get("QALT_SPARK_TOP_P") == "1"
+_TOP_P_CANDIDATES = 1024
 
 
 class Lookup:
@@ -53,10 +57,34 @@ def distribution(logits, temperature, top_p):
     probs = np.exp((scores - scores.max()) / temperature)
     probs /= probs.sum()
     if top_p < 1:
+        if _PARTIAL_TOP_P and temperature > 0 and _partial_top_p(probs, top_p):
+            return probs
         order = np.argsort(-probs)
         probs[order[np.cumsum(probs[order]) - probs[order] >= top_p]] = 0
         probs /= probs.sum()
     return probs
+
+
+def _partial_top_p(probs, top_p):
+    k = _TOP_P_CANDIDATES
+    n = probs.size
+    if n <= k:
+        return False
+    # Partition once. Everything outside the candidates is no larger than
+    # their minimum. A strict gap at the cutoff excludes any tie across it.
+    candidates = np.argpartition(probs, -k)[-k:]
+    order = candidates[np.argsort(-probs[candidates])]
+    ranked = probs[order]
+    prior = np.cumsum(ranked) - ranked
+    if not prior[-1] > top_p:
+        return False
+    cut = int(np.argmax(prior >= top_p))
+    if not cut or ranked[cut-1] == ranked[cut] or prior[cut] - top_p <= 1e-14:
+        return False
+    probs.fill(0)
+    probs[order[:cut]] = ranked[:cut]
+    probs /= probs.sum()
+    return True
 
 
 def draw(probs):

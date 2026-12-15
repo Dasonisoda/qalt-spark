@@ -112,7 +112,7 @@ inline void prewarm(Twin& t,const std::filesystem::path& path){
         // user prompt for a one-time shared weight transfer.
         for(int l=0;l<L;l++){
             TwinResult row{};
-            t.load(t.index.router[l],row);
+            t.loadRouter(l,row);
             for(int a=0;a<3;a++)t.load(t.index.matrix(l,N,a),row);
         }
         check(cudaStreamSynchronize(t.transfer));
@@ -226,7 +226,7 @@ struct LayerPrefill {
         auto s=t.compute.s,copy=t.transfer.s;
         auto epoch=++t.epoch;
         auto& first=reports[l];
-        auto router=t.load(t.index.router[l],first);
+        auto router=t.loadRouter(l,first);
         if(first.upload_bytes){t.ready.mark(copy);t.ready.block(s);}
         Byte* mask=nullptr;
         if(zero){
@@ -249,7 +249,7 @@ struct LayerPrefill {
                 check(cudaMemcpyAsync(mask,allow,N,cudaMemcpyHostToDevice,s));
             }
         }
-        int routerType=t.index.router[l].type;
+        int routerType=t.routerType(l);
         if(tc)tc->route(router,w,(float*)t.biases.ptr+l*N,packed,mask,n,routerType);
         else if(routerType==0)routeWindow<<<dim3(N/4,n),128,0,s>>>((const float*)router,w,
             (float*)t.biases.ptr+l*N,packed,mask);

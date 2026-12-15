@@ -79,7 +79,7 @@ inline void draftFfn(Twin& t,State* d,int l,SpecResult* reply){
     auto w=(Work*)t.workspace.ptr;
     auto& layer=t.stripe->layers[l];
     auto router=residentWeight(t,t.index.router[l]);
-    routeOne(router,t.index.router[l].type,w->x,w->score,(float*)t.biases.ptr+l*N,&w->route,&w->tickets,s);
+    routeOne(router,t.routerType(l),w->x,w->score,(float*)t.biases.ptr+l*N,&w->route,&w->tickets,s);
     ResidentMap map{layer.device,layer.bytes,layer.offset[1],layer.offset[2]};
     std::copy_n(layer.entries.loc,N,map.loc);
     // In device decode, Work::in is unused after mixNorm has produced x.

@@ -16,10 +16,11 @@ if [ -x "$root/.venv/bin/python3" ]; then
 fi
 
 usage() {
-    echo "Usage: qalt-spark.sh {doctor|server|server-prefill|pack-deepseek|chat} [args...]"
+    echo "Usage: qalt-spark.sh {doctor|server|server-prefill|server-fast|pack-deepseek|chat} [args...]"
     echo "  doctor        $PY src/doctor.py"
     echo "  server        $PY src/server.py --auto-snapshot"
     echo "  server-prefill  DeepSeek 1214 on GB10, unified pool, CED, tiled index and Engram read-ahead"
+    echo "  server-fast     server-prefill plus lossless router packing, Q5, attention and sparse decode"
     echo "  pack-deepseek $PY src/qalt_pack.py pack-deepseek [--single-drive ...]"
     echo "  chat          $PY src/server.py chat passthrough (use server for HTTP)"
 }
@@ -33,7 +34,11 @@ case "$cmd" in
     server)
         exec "$PY" "$root/src/server.py" --auto-snapshot "$@"
         ;;
-    server-prefill)
+    server-fast|server-prefill)
+        if [[ "$cmd" == server-fast ]]; then
+            export QALT_SPARK_TOP_P="${QALT_SPARK_TOP_P:-1}"
+            set -- --spark-router --spark-q5 --spark-compact-index --spark-attn "$@"
+        fi
         exec "$PY" "$root/src/server.py" --auto-snapshot --tc-prefill --no-prewarm-ram \
             --spark-ced --spark-encoder-cache --spark-index --spark-index-tile --spark-read-ahead "$@"
         ;;

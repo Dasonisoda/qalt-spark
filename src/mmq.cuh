@@ -1,16 +1,19 @@
 #pragma once
 // Included inside tc after Work. Each warp quantizes 32 activations. A
 // Q8_1 record also holds the scaled sum for Q5_K's minimum correction.
-__device__ __forceinline__ void pack32(const float* x,Q81* dst){
+__device__ __forceinline__ void pack32(const float* x,signed char* dst,__half2* ds){
     int lane=threadIdx.x%32;
     float v=x[lane],peak=fabsf(v);
     #pragma unroll
     for(int d=16;d;d/=2)peak=fmaxf(peak,__shfl_xor_sync(~0u,peak,d));
     float scale=peak/127.f;
     int q=scale?__float2int_rn(v/scale):0;
-    reinterpret_cast<signed char*>(dst->q)[lane]=static_cast<signed char>(q);
+    dst[lane]=static_cast<signed char>(q);
     int sum=__reduce_add_sync(~0u,q);
-    if(!lane)dst->ds=__floats2half2_rn(scale,scale*sum);
+    if(!lane)*ds=__floats2half2_rn(scale,scale*sum);
+}
+__device__ __forceinline__ void pack32(const float* x,Q81* dst){
+    pack32(x,reinterpret_cast<signed char*>(dst->q),&dst->ds);
 }
 __global__ void quantRows(const float* in,Q81* out,int n,int stride){
     int b=blockIdx.x*8+threadIdx.x/32;
@@ -99,8 +102,11 @@ inline void fastQKV(const Byte* qa,const Byte* kv,const float* x,float* q,float*
     else if(rows<=4)mmqQKV<4><<<blocks,128,0,s>>>(qa,kv,tmp,q,key,rows,stride);
     else mmqQKV<B><<<blocks,128,0,s>>>(qa,kv,tmp,q,key,rows,stride);
 }
+#include "spark_q5.cuh"
 inline void fastDense(const Byte* p,const float* x,float* y,int n,int m,int kind,
                       int count,int stride,Q81* tmp,cudaStream_t s){
+    static const bool spark=qalt_os::env_str("TC_SPARK_Q5")=="1";
+    if(spark&&sparkDense(p,x,y,n,m,kind,count,stride,tmp,s))return;
     int input=kind==113?32768:n;
     quantRows<<<dim3(input/256,count),256,0,s>>>(x,tmp,input,stride);
 #define MM(Q,T) mmqDense<Q,T><<<m/4,128,0,s>>>(p,tmp,y,n,count,stride,kind==113)

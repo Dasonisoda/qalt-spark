@@ -2,6 +2,7 @@
 #include <math_constants.h>
 #include "compute.cuh"
 #include "platform.hpp"
+#include "router_pack.hpp"
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
@@ -242,6 +243,10 @@ struct Twin {
     std::unique_ptr<Arena> cpuData;
     int cpuLimit=0;
     bool turbo=false;
+    const bool narrowRouters=qalt_os::env_str("TC_SPARK_ROUTER")=="1";
+    bool packedRouter[L]{};
+    int routerType(int l)const{return packedRouter[l]?30:index.router[l].type;}
+    const Byte* loadRouter(int l,TwinResult& result){return load(index.router[l],result,l);}
     uint64_t routedHits=0,routedRam=0,routedCount=0;
     bool mmq=qalt_os::env_has("TC_MMQ");
     template<bool gate> void runExperts(int type,const Jobs& jobs,int start,int n,Work* w,cudaStream_t s){
@@ -271,7 +276,7 @@ struct Twin {
         if(worker)std::fprintf(stderr,"host_experts=%llu host_join_us=%llu\n",
             (unsigned long long)cpuCount,(unsigned long long)cpuWait);
     }
-    const Byte* load(Ref r,TwinResult& result){
+    const Byte* load(Ref r,TwinResult& result,int router=-1){
         auto d=gpu.find(r);
         if(d>=0){
             ++result.vram_hits;
@@ -286,16 +291,20 @@ struct Twin {
             h=host.replace(0);
             if(host.slots[h].file>=0)sent[h].await();
             index.read(r,host.at(h));
+            if(router>=0&&narrowRouters&&r.type==0)
+                packedRouter[router]=packRouter(host.at(h),size_t(D)*N);
             result.reads++;result.disk_bytes+=r.bytes;
             host.slots[h]={r.file,r.off,++tick,0};
         }else{
             result.ram_hits++;
             host.slots[h].at=++tick;
         }
-        check(cudaMemcpyAsync(gpu.at(d),host.at(h),r.bytes,cudaMemcpyHostToDevice,transfer));
+        // Keep original slot geometry so this never changes expert admission.
+        size_t bytes=router>=0&&packedRouter[router]?r.bytes/2:r.bytes;
+        check(cudaMemcpyAsync(gpu.at(d),host.at(h),bytes,cudaMemcpyHostToDevice,transfer));
         sent[h].mark(transfer);
         gpu.slots[d]={r.file,r.off,++tick,epoch};
-        result.upload_bytes+=r.bytes;
+        result.upload_bytes+=bytes;
         return gpu.at(d);
     }
     void joinCpu(int count,int l){
@@ -321,13 +330,13 @@ struct Twin {
         auto w=reinterpret_cast<Work*>(workspace.ptr);
         auto answer=reinterpret_cast<Route*>(reply.ptr);
         Jobs j{};
-        auto route=load(index.router[l],result);
+        auto route=loadRouter(l,result);
         bool loadingRouter=result.upload_bytes!=0;
         if(loadingRouter)ready.mark(transfer);
         if(!device)check(cudaMemcpyAsync(w->in,x,4*D,cudaMemcpyHostToDevice,compute));
         if(!device)rms<<<1,256,0,compute>>>(w->in,(float*)norms.ptr+l*D,w->x);
         if(loadingRouter)ready.block(compute);
-        routeOne(route,index.router[l].type,w->x,w->score,(float*)biases.ptr+l*N,&w->route,&w->tickets,compute);
+        routeOne(route,routerType(l),w->x,w->score,(float*)biases.ptr+l*N,&w->route,&w->tickets,compute);
         check(cudaGetLastError());
         check(cudaMemcpyAsync(answer,&w->route,sizeof(Route),cudaMemcpyDeviceToHost,compute));
         const bool cpuReady=cpuLimit!=0;

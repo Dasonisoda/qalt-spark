@@ -150,7 +150,7 @@ struct Window {
         auto w=(Work*)t.workspace.ptr;
         auto reply=(Route*)t.reply.ptr;
         auto& first=reports[l];
-        auto router=t.load(t.index.router[l],first);
+        auto router=t.loadRouter(l,first);
         if(first.upload_bytes){t.ready.mark(copy);t.ready.block(s);}
         require(count>=1&&count<=B,"bad routing window");
         auto packed=reinterpret_cast<Route*>(w+B);
@@ -162,7 +162,7 @@ struct Window {
                 rankBatch<<<count,32,0,s>>>(w,bias,packed);
             }else routeWindow<<<dim3(N/4,count),128,0,s>>>(p,w,bias,packed);
         };
-        if(t.index.router[l].type==0)launchRouter((const float*)router);
+        if(t.routerType(l)==0)launchRouter((const float*)router);
         else launchRouter((const unsigned short*)router);
         check(cudaMemcpyAsync(reply,packed,count*sizeof(Route),cudaMemcpyDeviceToHost,s));
         if(t.cpuLimit)for(int k=0;k<count;k++)
