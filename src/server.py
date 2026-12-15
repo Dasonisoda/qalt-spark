@@ -1740,6 +1740,13 @@ def options(argv=None, config=None):
 
 
 def main():
+    if os.name == "nt":
+        # The decoder owns the CUDA context. Spawn it under the same native
+        # host even when sys.executable points to the venv's python.exe.
+        import _winapi
+        image = _winapi.GetModuleFileName(0)
+        if os.path.basename(image).lower() == "qalt.exe":
+            mp.set_executable(image)
     a, env = options()
     server = Server((a.host, a.port), Handler)
     try:

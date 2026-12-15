@@ -132,6 +132,10 @@ def main():
         check(binary.is_file() and binary.stat().st_size, binary.name,
               "found" if binary.is_file() else "missing", r".\setup.ps1 -Build")
 
+    host = ROOT / "bin" / "QALT.exe"
+    present = host.is_file() and host.stat().st_size > 0
+    check(present, host.name, "found" if present else r"using Python fallback; run .\build.cmd --universal")
+
     launch = r".\qalt-tray.cmd or .\qalt-server.cmd"
     if not (ROOT / "qalt.json").is_file():
         check(False, "qalt.json", "missing", "Copy-Item qalt.example.json qalt.json")

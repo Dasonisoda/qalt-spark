@@ -169,9 +169,12 @@ def port_open():
 def launch():
     if port_open():
         raise RuntimeError(f"Port {PORT} is already in use. Stop the existing server before starting QALT Tray.")
+    host = ROOT / "bin" / "QALT.exe"
+    if not host.is_file():
+        host = Path(sys.executable).with_name("python.exe")
     CACHE.mkdir(exist_ok=True)
     with (CACHE / "qalt-tray.log").open("wb") as log:
-        return subprocess.Popen([Path(sys.executable).with_name("python.exe"), "-u", "src/server.py",
+        return subprocess.Popen([str(host), "-u", str(ROOT / "src" / "server.py"),
                                  "--standby",
                                  "--auto-snapshot", "--exit-on-stdin-eof"], cwd=ROOT,
                                 env=dict(os.environ, PYTHONUTF8="1"),

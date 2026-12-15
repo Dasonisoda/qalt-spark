@@ -31,6 +31,7 @@
 !/src/*.cu
 !/src/*.cuh
 !/src/*.cpp
+!/src/qalt_host.rc
 !/src/*.h
 !/src/*.hpp
 !/src/chat.html
