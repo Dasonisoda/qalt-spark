@@ -1,9 +1,20 @@
-"""Windows text client. Inference runs inside 5090v24.exe and v5090_core.dll."""
+"""Cross-platform text client. Inference runs inside 5090v24.exe and v5090_core.dll on Windows, or libv5090_core.so on Linux."""
 import argparse, codecs, datetime, hashlib, json, os, pathlib, subprocess, sys
 import regex
 
 HERE=pathlib.Path(__file__).resolve().parent
 ROOT=HERE.parent
+IS_WINDOWS = sys.platform == "win32" or os.name == "nt"
+CORE_LIB_NAME = "v5090_core.dll" if IS_WINDOWS else "libv5090_core.so"
+CORE_EXE_NAME = "5090v24.exe" if IS_WINDOWS else "5090v24"
+
+
+def core_lib():
+    return ROOT / "bin" / CORE_LIB_NAME
+
+
+def core_exe():
+    return ROOT / "bin" / CORE_EXE_NAME
 if __package__:
     from . import qalt_config, qalt_index
 else:
@@ -185,7 +196,7 @@ def session(a,env,tok):
         turns.append((label,ids,limit,path))
     auto_prefill(a,env,max(len(ids) for _,ids,_,_ in turns))
     payload=''.join(f"{limit}\t{path or ''}\t{' '.join(map(str,ids))}\n" for _,ids,limit,path in turns)
-    cmd=[str(ROOT/'bin/5090v24.exe'),'--session',str(a.cache)]
+    cmd=[str(core_exe()),'--session',str(a.cache)]
     r=subprocess.run(cmd,cwd=ROOT,env=env,input=payload,encoding='utf8',capture_output=True)
     if r.returncode:raise RuntimeError(r.stderr)
     chunks=r.stdout.split('@done\n')
@@ -333,12 +344,33 @@ def cublas_dir(parser):
         from qalt_config import load
     tools=os.environ.get('TOOLCHAIN') or load().get('toolchain')
     cuda=os.environ.get('CUDA_PATH') or (pathlib.Path(tools)/'cuda' if tools else None)
+    if IS_WINDOWS:
+        if cuda:
+            for lib in (pathlib.Path(cuda)/'bin/x64',pathlib.Path(cuda)/'bin'):
+                if (lib/'cublas64_13.dll').is_file():return lib
+        dll=shutil.which('cublas64_13.dll')
+        if dll:return pathlib.Path(dll).parent
+        parser.error('CUDA 13 cuBLAS unavailable, set CUDA_PATH or TOOLCHAIN')
+    # Linux (DGX Spark): cuBLAS ships with the CUDA toolkit, typically
+    # /usr/local/cuda/lib64. Accept any libcublas.so* there or on the linker path.
+    candidates=[]
     if cuda:
-        for lib in (pathlib.Path(cuda)/'bin/x64',pathlib.Path(cuda)/'bin'):
-            if (lib/'cublas64_13.dll').is_file():return lib
-    dll=shutil.which('cublas64_13.dll')
-    if dll:return pathlib.Path(dll).parent
-    parser.error('CUDA 13 cuBLAS unavailable, set CUDA_PATH or TOOLCHAIN')
+        candidates.append(pathlib.Path(cuda)/'lib64')
+    candidates.extend([pathlib.Path('/usr/local/cuda/lib64'),pathlib.Path('/usr/lib/x86_64-linux-gnu')])
+    for lib in candidates:
+        try:
+            if next(lib.glob('libcublas.so*'),None):return lib
+        except OSError:
+            continue
+    for name in ('libcublas.so.13','libcublas.so.12','libcublas.so'):
+        found=shutil.which(name)
+        if found:return pathlib.Path(found).parent
+    import ctypes.util
+    found=ctypes.util.find_library('cublas')
+    if found:
+        parent=pathlib.Path(found).parent
+        if parent.name:return parent
+    parser.error('CUDA cuBLAS unavailable, set CUDA_PATH or install the CUDA toolkit')
 
 def tensor_env(a,p,env):
     cap=a.prefill_ram_cap
@@ -353,7 +385,10 @@ def tensor_env(a,p,env):
     if a.tc_prefill:
         if a.layer_prefill is False:p.error('--tc-prefill requires layer prefill')
         lib=cublas_dir(p)
-        env['PATH']=str(lib)+os.pathsep+env.get('PATH',os.environ['PATH'])
+        if IS_WINDOWS:
+            env['PATH']=str(lib)+os.pathsep+env.get('PATH',os.environ['PATH'])
+        else:
+            env['LD_LIBRARY_PATH']=str(lib)+os.pathsep+env.get('LD_LIBRARY_PATH',os.environ.get('LD_LIBRARY_PATH',''))
         env.update(TC_TENSOR_PREFILL='1',TC_LAYER_PREFILL='1',TC_PREFILL='8',TC_PAGE_MIB='0')
 
 def layer_env(a,p,env):
@@ -381,7 +416,7 @@ def main():
     ap.add_argument('--quant',choices=('IQ1_M','IQ2_XS'))
     ap.add_argument('question',nargs='?')
     ap.add_argument('--tokens',type=int,help='maximum generated tokens, default up to 320')
-    ap.add_argument('--ctx',type=int,default=65536,help='total token capacity, 1..65536')
+    ap.add_argument('--ctx',type=int,default=65536,help='total token capacity, 1..1048576')
     ap.add_argument('--prefix-cache',action=argparse.BooleanOptionalAction,help='reuse full token prefixes between session requests (default on without trace/dump)')
     ap.add_argument('--cache',type=int,default=18432)
     ap.add_argument('--ram',type=int,help='host cache budget in MiB, 0 disables')
@@ -421,7 +456,7 @@ def main():
     a.auto_layer=(a.preset in ('exact','balanced','fast') and a.layer_prefill is None and a.prefill is None
                   and not (a.tc_prefill or a.prefill_ram_cap is not None or a.prefill_vram_only or a.prefill_zero_ssd or a.profile or a.draft or a.dump_hidden or a.cpu_worker or a.cpu_experts))
     if a.prefill is None:a.prefill=8 if a.layer_prefill or a.tc_prefill or a.prefill_ram_cap is not None or a.prefill_vram_only or a.prefill_zero_ssd else 3
-    if not 1<=a.ctx<=65536:ap.error('--ctx must be 1..65536')
+    if not 1<=a.ctx<=1048576:ap.error('--ctx must be 1..1048576')
     if a.prefix_cache and (not a.session or a.dump_hidden):ap.error('prefix caching requires a session without hidden dumps')
     if not 0<=a.self_threshold<=1:ap.error('invalid self threshold')
     if a.self_spec and (a.draft or a.profile or a.ngram or a.combined):ap.error('self speculation requires draft 0 without profiling')
@@ -467,7 +502,10 @@ def main():
     if a.blas_check:
         if a.graphs:ap.error('--blas-check conflicts with --graphs')
         lib=cublas_dir(ap)
-        env['PATH']=str(lib)+os.pathsep+env['PATH']
+        if IS_WINDOWS:
+            env['PATH']=str(lib)+os.pathsep+env['PATH']
+        else:
+            env['LD_LIBRARY_PATH']=str(lib)+os.pathsep+env.get('LD_LIBRARY_PATH',os.environ.get('LD_LIBRARY_PATH',''))
         env['TC_BLAS']='1'
     validate(env,a.verify_model)
     if a.verify_model:
@@ -504,7 +542,7 @@ def main():
         folder.mkdir(parents=True)
         trace=str(folder)
         print(folder,file=sys.stderr)
-    cmd=[str(ROOT/'bin/5090v24.exe'),str(a.tokens),str(a.cache),trace]
+    cmd=[str(core_exe()),str(a.tokens),str(a.cache),trace]
     env['TC_STDIN_IDS']='1'
     dec=codecs.getincrementaldecoder('utf8')('replace')
     out=[]

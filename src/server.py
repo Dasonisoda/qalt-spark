@@ -30,6 +30,22 @@ import generic_chat
 import messages_api
 from kv_cache import MAX_QWEN_BODY, MAX_BODY, HostBuffer, KVSlotManager, Snapshots, digest
 
+IS_WINDOWS = sys.platform == "win32" or os.name == "nt"
+CORE_LIB_NAME = "v5090_core.dll" if IS_WINDOWS else "libv5090_core.so"
+
+
+def core_lib_path():
+    return str(text.ROOT / "bin" / CORE_LIB_NAME)
+
+
+def _popen_nw_kwargs():
+    # creationflags is Windows-only; passing it on POSIX raises or is ignored
+    # depending on the Python build, so only supply it on Windows.
+    if IS_WINDOWS:
+        return dict(creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    return {}
+
+
 SPEC_KEYS = ("draft_n", "draft_accepted", "acceptance_pct", "spec_steps", "spec_tok_per_step", "mtp_calls", "lookup_n", "vram_hit_rate")
 ENGINE_NAME = "QALT"
 MODEL_ID = "deepseek-v4.1-flash-iq2-xs"
@@ -328,7 +344,7 @@ class ModelSpec(c.Structure):
 
 
 def load_library(runner=False):
-    lib = c.CDLL(str(text.ROOT / "bin/v5090_core.dll"))
+    lib = c.CDLL(core_lib_path())
     p, i, s = c.c_void_p, c.c_int, c.c_char_p
     for name, ret, args in [
         ("decoder_open_ctx", p, [s, s, i, s, i]), ("decoder_close", None, [p]),
@@ -367,8 +383,24 @@ MIB = 1024**2
 
 
 class Nvml:
+    """Thin NVML wrapper that works on Windows (nvml.dll) and Linux (libnvidia-ml.so.1)."""
+
     def __init__(self):
-        self.lib = c.WinDLL("nvml.dll", winmode=0x800)  # System32
+        candidates = ("nvml.dll",) if IS_WINDOWS else ("libnvidia-ml.so.1", "libnvidia-ml.so")
+        last = None
+        for candidate in candidates:
+            try:
+                if IS_WINDOWS:
+                    self.lib = c.WinDLL(candidate, winmode=0x800)  # System32
+                else:
+                    self.lib = c.CDLL(candidate)
+                last = None
+                break
+            except OSError as exc:
+                last = exc
+                continue
+        else:
+            raise OSError(f"NVML unavailable ({last})")
         self.device = c.c_void_p()
         if self.lib.nvmlInit_v2():
             raise OSError("NVML init failed")
@@ -430,8 +462,16 @@ def free_vram_mib():
     try:
         return int(subprocess.check_output(
             ["nvidia-smi", "-i", "0", "--query-gpu=memory.free", "--format=csv,noheader,nounits"],
-            timeout=2, stderr=subprocess.DEVNULL, creationflags=subprocess.CREATE_NO_WINDOW))
+            timeout=2, stderr=subprocess.DEVNULL, **_popen_nw_kwargs()))
     except (OSError, ValueError, subprocess.SubprocessError):
+        try:
+            import budget as _budget
+            if _budget.is_unified_memory():
+                avail = _budget.available_bytes()
+                if avail and avail > 0:
+                    return int(avail // (1024 * 1024))
+        except Exception:
+            pass
         raise InsufficientVRAM("Cannot verify free GPU VRAM. Check NVML or nvidia-smi before loading.")
 
 
@@ -451,7 +491,7 @@ def run_hook(hooks, key, *, wait=True):
     if wait and port and not _port_listening(port):
         return False
     flags = dict(stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+                 **_popen_nw_kwargs())
     try:
         if wait:
             subprocess.run(cmd, timeout=45, check=True, **flags)
@@ -468,12 +508,12 @@ def smi_gpu():
              "temperature.gpu,power.draw,power.limit,clocks.gr")
     line = subprocess.check_output(["nvidia-smi", "-i", "0", "--query-gpu=" + query,
                                     "--format=csv,noheader,nounits"], timeout=2, text=True,
-                                   stderr=subprocess.DEVNULL, creationflags=subprocess.CREATE_NO_WINDOW)
+                                   stderr=subprocess.DEVNULL, **_popen_nw_kwargs())
     result = dict.fromkeys(GPU_KEYS)
     for key, value in zip(GPU_KEYS, line.strip().split(",")):
         try:
             result[key] = value.strip() if key == "name" else float(value)
-        except ValueError:  # N/A on some laptop sensors
+        except ValueError:  # N/A on some laptop sensors or GB10 unified memory
             pass
     return result
 
@@ -483,20 +523,71 @@ class MemoryStatus(c.Structure):
                 ("available", c.c_uint64), ("other", c.c_uint64 * 5)]
 
 
+def _linux_meminfo():
+    """Return (total_bytes, available_bytes) from /proc/meminfo, or (None, None)."""
+    total = avail = None
+    try:
+        with open("/proc/meminfo", encoding="utf8") as f:
+            for line in f:
+                if line.startswith("MemTotal:"):
+                    total = int(line.split()[1]) * 1024
+                elif line.startswith("MemAvailable:"):
+                    avail = int(line.split()[1]) * 1024
+                if total is not None and avail is not None:
+                    break
+    except OSError:
+        pass
+    return total, avail
+
+
+def _linux_cpu_times():
+    """Return (total, idle) jiffies from /proc/stat, or None."""
+    try:
+        with open("/proc/stat", encoding="utf8") as f:
+            parts = f.readline().split()
+        if parts and parts[0] == "cpu":
+            values = list(map(int, parts[1:]))
+            return sum(values), values[3] if len(values) > 3 else 0
+    except (OSError, ValueError):
+        pass
+    return None
+
+
 def read_host(previous):
     host = dict.fromkeys(HOST_KEYS)
-    mem = MemoryStatus(c.sizeof(MemoryStatus))
-    if c.windll.kernel32.GlobalMemoryStatusEx(c.byref(mem)) and mem.total:
-        used = mem.total - mem.available
-        host.update(ram_used_mib=used // MIB, ram_total_mib=mem.total // MIB,
-                    ram_pct=round(100 * used / mem.total, 1))
-    idle, kernel, user = c.c_uint64(), c.c_uint64(), c.c_uint64()
-    if c.windll.kernel32.GetSystemTimes(c.byref(idle), c.byref(kernel), c.byref(user)):
-        total = kernel.value + user.value  # kernel includes idle
-        if previous and total > previous[0]:
-            load = 1 - (idle.value - previous[1]) / (total - previous[0])
+    if IS_WINDOWS:
+        mem = MemoryStatus(c.sizeof(MemoryStatus))
+        try:
+            if c.windll.kernel32.GlobalMemoryStatusEx(c.byref(mem)) and mem.total:
+                used = mem.total - mem.available
+                host.update(ram_used_mib=used // MIB, ram_total_mib=mem.total // MIB,
+                            ram_pct=round(100 * used / mem.total, 1))
+        except (OSError, AttributeError):
+            pass
+        try:
+            idle, kernel, user = c.c_uint64(), c.c_uint64(), c.c_uint64()
+            if c.windll.kernel32.GetSystemTimes(c.byref(idle), c.byref(kernel), c.byref(user)):
+                total = kernel.value + user.value  # kernel includes idle
+                if previous and total > previous[0]:
+                    load = 1 - (idle.value - previous[1]) / (total - previous[0])
+                    host["cpu_pct"] = round(100 * max(0, min(1, load)), 1)
+                previous = total, idle.value
+        except (OSError, AttributeError):
+            pass
+        return host, previous
+    # Linux: /proc/meminfo + /proc/stat (works on DGX Spark unified memory).
+    total, avail = _linux_meminfo()
+    if total:
+        used = total - (avail or 0)
+        host.update(ram_used_mib=used // MIB, ram_total_mib=total // MIB,
+                    ram_pct=round(100 * used / total, 1))
+    times = _linux_cpu_times()
+    if times:
+        total_j, idle_j = times
+        if previous and total_j > previous[0]:
+            load = 1 - (idle_j - previous[1]) / (total_j - previous[0])
             host["cpu_pct"] = round(100 * max(0, min(1, load)), 1)
-        previous = total, idle.value
+        previous = total_j, idle_j
     return host, previous
 
 
@@ -509,9 +600,14 @@ class DiskCounters:
 
     def __init__(self, drives):
         self.drives = drives
-        self.query = c.c_void_p()
+        self.query = None
         self.handles = {}
         self.peak = None
+        self.lib = None
+        if not IS_WINDOWS:
+            # No PDH on Linux; disk stats stay None (dashboard shows nulls).
+            return
+        self.query = c.c_void_p()
         try:
             self.lib = c.WinDLL("pdh.dll")
             if self.lib.PdhOpenQueryW(None, 0, c.byref(self.query)):
@@ -526,8 +622,11 @@ class DiskCounters:
             self.close()
 
     def close(self):
-        if self.query:
-            self.lib.PdhCloseQuery(self.query)
+        if self.query and self.lib is not None:
+            try:
+                self.lib.PdhCloseQuery(self.query)
+            except (OSError, AttributeError):
+                pass
             self.query = None
 
     @classmethod
@@ -580,7 +679,10 @@ class Telemetry:
             paths = qalt_index.shards(a.models[a.model_id])
             weights = {}
             for path in paths:
-                drive = path.drive.upper()
+                if IS_WINDOWS:
+                    drive = path.drive.upper() or str(path.anchor).upper()
+                else:
+                    drive = str(path.anchor) or "/"
                 weights[drive] = weights.get(drive,0) + (path.stat().st_size if path.is_file() else 0)
             size = sum(weights.values())
             self.drives = list(zip(weights, qalt_config.percentages([max(1,v) for v in weights.values()])))
@@ -625,9 +727,12 @@ class Telemetry:
                 with self.lock:
                     self.host, self.gpu = host, gpu
                     self.nvme = nvme
+                    def _disk_key(letter):
+                        ch = (letter or "n")[0].lower()
+                        return (ch if ch.isalnum() else "n") + "_read_mb_s"
                     self.series.append(dict(t=time.time(), gpu_util=gpu["util_pct"], vram_pct=pct,
                                             nvme_read_mb_s=nvme["total_read_mb_s"],
-                                            **{r["letter"][0].lower()+"_read_mb_s": r["read_mb_s"]
+                                            **{_disk_key(r["letter"]): r["read_mb_s"]
                                                for r in nvme["drives"]},
                                             temp_c=gpu["temp_c"], ram_pct=host["ram_pct"],
                                             cpu_pct=host["cpu_pct"]))
@@ -635,7 +740,10 @@ class Telemetry:
         finally:
             disks.close()
             if nvml:
-                nvml.lib.nvmlShutdown()
+                try:
+                    nvml.lib.nvmlShutdown()
+                except (OSError, AttributeError):
+                    pass
 
     def configure_power(self, changes):
         with self.lock:
@@ -723,7 +831,7 @@ def disk_index(args, readonly=False, vocab=None):
     else:
         pack = qalt_config.deepseek(args.models[args.model_id])["pack"]
         signature = (pack/"model.json").read_bytes()
-    tag = digest((text.ROOT/"bin/v5090_core.dll").read_bytes() + signature)
+    tag = digest((text.ROOT/"bin"/CORE_LIB_NAME).read_bytes() + signature)
     return cls(root, args.quant, args.ctx, tag, vocab=vocab)
 
 
@@ -748,11 +856,14 @@ def deepseek_spec(cfg, quant):
         return None
     spec = dict(spec_max=7, mtp_max=3, spec_min_p=.65, prompt_lookup=True)
     spec.update({k: cfg[k] for k in spec if k in cfg})
-    for k, maximum in (("spec_max", 7), ("mtp_max", 3)):
+    paths = qalt_config.deepseek(dict(cfg,quant=quant))
+    has_dspark = bool(paths.get("dspark"))
+    max_mtp = 5 if has_dspark else 3
+    for k, maximum in (("spec_max", 7), ("mtp_max", max_mtp)):
         require(type(spec[k]) is int and 0 <= spec[k] <= maximum, "invalid DeepSeek " + k)
     require(type(spec["prompt_lookup"]) is bool and type(spec["spec_min_p"]) in (int, float)
             and 0 <= spec["spec_min_p"] <= 1, "invalid DeepSeek draft settings")
-    if not qalt_config.deepseek(dict(cfg,quant=quant))["eagle"]:
+    if not (paths.get("eagle") or paths.get("dspark")):
         spec["mtp_max"] = 0
     return spec if spec["spec_max"] and (spec["prompt_lookup"] or spec["mtp_max"]) else None
 
@@ -777,6 +888,7 @@ class Engine:
                 env["TC_PREWARM_RAM"] = str(text.ROOT / cfg["expert_rank"])
         for key in list(os.environ):
             if key.startswith("TC_"):
+                # Covers TC_MTP, TC_SPARK_PATH, TC_SPARK_DK, TC_SPARK_SLOTS, TC_SPARK_TWO.
                 del os.environ[key]
         os.environ.update(env)
         if self.qwen:
@@ -785,20 +897,38 @@ class Engine:
             if args.tc_prefill:
                 os.environ["TC_TENSOR_PREFILL"] = "1"
             dll = text.cublas_dir(argparse.ArgumentParser())
-            os.environ["PATH"] = str(dll) + os.pathsep + os.environ["PATH"]
+            if IS_WINDOWS:
+                os.environ["PATH"] = str(dll) + os.pathsep + os.environ["PATH"]
+            else:
+                prev = os.environ.get("LD_LIBRARY_PATH", "")
+                os.environ["LD_LIBRARY_PATH"] = str(dll) + (os.pathsep + prev if prev else "")
         if self.qwen and cfg.get("expert_rank"):
             os.environ["TC_QWEN_RANK"] = str(text.ROOT / cfg["expert_rank"])
         self.spec_cfg = None
+        self.uses_dspark = False
+        self.draft_vocab = None
         if not self.gguf and args.layer_prefill:
             self.spec_cfg = deepseek_spec(cfg, args.quant)
             if self.spec_cfg and self.spec_cfg["mtp_max"]:
-                checkpoint = qalt_config.deepseek(cfg)["eagle"]
-                if checkpoint.is_file():
-                    text.eagle_env(checkpoint, os.environ, argparse.ArgumentParser())
+                paths = qalt_config.deepseek(cfg)
+                eagle = paths.get("eagle")
+                dspark = paths.get("dspark")
+                if dspark is not None and dspark.is_file() and not eagle:
+                    os.environ["TC_MTP"] = "1"
+                    os.environ["TC_SPARK_PATH"] = str(dspark)
+                    if cfg.get("dspark_dk") is not None:
+                        os.environ["TC_SPARK_DK"] = str(cfg["dspark_dk"])
+                    self.uses_dspark = True
+                    self.draft_vocab = None
                 else:
-                    self.spec_cfg["mtp_max"] = 0
-                    if not self.spec_cfg["prompt_lookup"]:
-                        self.spec_cfg = None
+                    self.uses_dspark = False
+                    checkpoint = eagle
+                    if checkpoint is not None and checkpoint.is_file():
+                        text.eagle_env(checkpoint, os.environ, argparse.ArgumentParser())
+                    else:
+                        self.spec_cfg["mtp_max"] = 0
+                        if not self.spec_cfg["prompt_lookup"]:
+                            self.spec_cfg = None
         if self.qwen:
             # Model configuration owns the worker's native MTP settings.
             for key in ("TC_QWEN_MTP_DIR", "TC_QWEN_MTP_CACHE"):
@@ -815,21 +945,26 @@ class Engine:
             self.spec_cfg = dict(cfg,mtp_max=0)
         self.logits = np.empty(len(self.chat.bpe.names), np.float32)
         self.reports = c.create_string_buffer(88 * 40)
-        # The DLL prints the allocation after WDDM headroom adjustments. Capture
-        # only while loading the DLL, then restore and replay stderr.
-        # /MT gives the DLL its own CRT, which snapshots STD_ERROR_HANDLE
-        # when loaded. Keep that handle alive until decoder_close.
-        import msvcrt
-        log = self.native_log = tempfile.TemporaryFile(dir=text.ROOT, buffering=0)
-        win = c.WinDLL("kernel32")
-        win.GetStdHandle.restype = c.c_void_p
-        win.SetStdHandle.argtypes = [c.c_int, c.c_void_p]
-        saved = win.GetStdHandle(-12)
-        try:
-            win.SetStdHandle(-12, msvcrt.get_osfhandle(log.fileno()))
+        if IS_WINDOWS:
+            # The DLL prints the allocation after WDDM headroom adjustments. Capture
+            # only while loading the DLL, then restore and replay stderr.
+            # /MT gives the DLL its own CRT, which snapshots STD_ERROR_HANDLE
+            # when loaded. Keep that handle alive until decoder_close.
+            import msvcrt
+            log = self.native_log = tempfile.TemporaryFile(dir=text.ROOT, buffering=0)
+            win = c.WinDLL("kernel32")
+            win.GetStdHandle.restype = c.c_void_p
+            win.SetStdHandle.argtypes = [c.c_int, c.c_void_p]
+            saved = win.GetStdHandle(-12)
+            try:
+                win.SetStdHandle(-12, msvcrt.get_osfhandle(log.fileno()))
+                self.lib = load_library(runner=True)
+            finally:
+                win.SetStdHandle(-12, saved)
+        else:
+            # Linux: the .so writes to the inherited stderr; no handle swap needed.
+            self.native_log = log = tempfile.TemporaryFile(dir=text.ROOT, buffering=0)
             self.lib = load_library(runner=True)
-        finally:
-            win.SetStdHandle(-12, saved)
         self.ptr = self.lib.qalt_open(args.arch.encode(), args.model_id.encode(), args.quant.encode(),
             env.get("TC_MODEL_DIR","").encode(), env.get("TC_AUX_DIR","").encode(),
             c.byref(index) if index else None, args.ctx, cfg.get("gpu_mib",GPU_MIB), cfg.get("ram_mib",HOST_MIB))
@@ -840,8 +975,11 @@ class Engine:
         if self.qwen or self.spec_cfg:
             telemetry.engine["mtp_enabled"] = self.lib.qalt_draft_status(self.ptr, None, None) > 0
         if self.spec_cfg and telemetry.engine["mtp_enabled"]:
-            vocab = directory / "draft_vocab.bin" if self.qwen else os.environ["TC_EAGLE_LIST"]
-            self.draft_vocab = np.fromfile(vocab, dtype="<i4")
+            if getattr(self, "uses_dspark", False):
+                self.draft_vocab = None
+            else:
+                vocab = directory / "draft_vocab.bin" if self.qwen else os.environ["TC_EAGLE_LIST"]
+                self.draft_vocab = np.fromfile(vocab, dtype="<i4")
         spec = self.lib.qalt_spec(self.ptr).contents
         require(spec.arch_name.decode()==args.arch and spec.vocab_size==len(self.logits) and
                 spec.max_ctx==args.ctx, "incompatible native model descriptor")
@@ -1624,6 +1762,9 @@ class Server(ThreadingHTTPServer):
     def server_bind(self):
         if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
             self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        elif not IS_WINDOWS:
+            self.allow_reuse_address = True
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         super().server_bind()
 
 
@@ -1713,8 +1854,8 @@ def options(argv=None, config=None):
                 a.prefill_zero_ssd = mode == "zero-ssd"
                 if mode == "cap16":
                     a.prefill_ram_cap = 16
-    if not 1 <= a.ctx <= 65536 or not 1 <= a.port <= 65535:
-        p.error("ctx must be 1..65536 and port must be 1..65535")
+    if not 1 <= a.ctx <= 1048576 or not 1 <= a.port <= 65535:
+        p.error("ctx must be 1..1048576 and port must be 1..65535")
     if a.prefill_zero_ssd and (not a.layer_prefill or a.preset == "exact"):
         p.error("--prefill-zero-ssd requires dynamic layer prefill")
     env = dict(TC_ROOMY="1", TC_RAM_MIB=str(40960 if a.tc_prefill else HOST_MIB), TC_LFU="1", TC_PREFILL="8")
@@ -1755,9 +1896,11 @@ def main():
                 # The supervisor reads the original pipe through sys.stdin.
                 # A synchronous Windows ReadFile there can block child startup
                 # if Python probes the same standard handle during spawn.
-                import msvcrt
-                if not c.windll.kernel32.SetStdHandle(-10, c.c_void_p(msvcrt.get_osfhandle(null.fileno()))):
-                    raise c.WinError()
+                # Linux inherits the pipe cleanly; no handle swap needed.
+                if IS_WINDOWS:
+                    import msvcrt
+                    if not c.windll.kernel32.SetStdHandle(-10, c.c_void_p(msvcrt.get_osfhandle(null.fileno()))):
+                        raise c.WinError()
             server.initialize(a, env)
             if a.exit_on_stdin_eof:
                 def watch():

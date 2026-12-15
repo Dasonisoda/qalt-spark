@@ -1,4 +1,5 @@
 #pragma once
+#include <climits>
 #include "qalt_math.cuh"
 #include "qwen_int8.cuh"
 
@@ -329,7 +330,8 @@ struct Directory {
     size_t init(const Config& c,size_t budget){
         require(c.files>0&&c.files<=256&&c.paths&&c.sizes&&c.base.tensors&&c.base.count>0,"invalid GGUF index");
         for(int i=0;i<c.files;i++){
-            files.emplace_back(std::filesystem::path(c.paths[i]),std::ios::binary|std::ios::ate);
+            auto path=std::filesystem::u8path(qalt_os::wstr_to_utf8(c.paths[i]));
+            files.emplace_back(path,std::ios::binary|std::ios::ate);
             require(files.back()&&uint64_t(files.back().tellg())==c.sizes[i],"GGUF missing or changed");
         }
         size_t total=0;
@@ -402,7 +404,7 @@ struct ExpertCache {
         gpu.slots.resize(cap);
         dev.reset(new Arena(cap*bytes));
         stats.gpu_bytes+=cap*bytes;
-        if(cap<size_t(c.experts)){
+        if(cap<size_t(c.experts)&&h){
             host.slots.resize(std::min<size_t>(c.experts,h/bytes));
             require(!host.empty(),"RAM budget must fit one expert per offloaded layer");
             ram.reset(new RamSlab(host.size()*bytes,false));
@@ -504,7 +506,8 @@ struct arch_generic_gguf final:ArchRunner {
         int hd=c.heads*d,kd=c.kv*d,ff=std::max(f,c.shared);
         int stride=c.cache==1?((d+3)&~3)+4*((d+31)/32):d*c.cache;
         att={c.heads,c.kv,d,c.rot,c.hybrid,c.cache,stride,c.adjacent,c.theta,c.eps};
-        size_t budget=gpu*MiB;
+        size_t total;
+        size_t budget=std::min(gpu*MiB,availableDeviceBytes(total));
         stats.gpu_bytes=dir.init(cfg,budget);
         embedding=dir.get("token_embd.weight",w,c.vocab);
         output=dir.map.count("output.weight")?dir.get("output.weight",w,c.vocab):embedding;
@@ -581,8 +584,8 @@ struct arch_generic_gguf final:ArchRunner {
         }
         check(cudaDeviceSynchronize());
         reset();
-        std::fprintf(stderr,"generic_gguf gpu_cache_mib=%llu ram_actual_mib=%llu gpu_experts=0 host_experts=0 timeline_bytes=%llu\n",
-            stats.gpu_bytes/MiB,stats.host_bytes/MiB,stats.kv_bytes);
+        std::fprintf(stderr,"generic_gguf gpu_cache_mib=%zu ram_actual_mib=%zu gpu_experts=0 host_experts=0 timeline_bytes=%zu\n",
+            size_t(stats.gpu_bytes/MiB),size_t(stats.host_bytes/MiB),size_t(stats.kv_bytes));
     }
     ~arch_generic_gguf(){if(graph)cudaGraphExecDestroy(graph);}
     bool packedInput(Weight w,int n)const{

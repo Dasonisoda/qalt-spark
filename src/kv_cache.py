@@ -12,7 +12,7 @@ from dataclasses import dataclass, field
 
 MIB = 1 << 20
 MAX_SLOTS = 3
-MAX_BODY = 132 * MIB
+MAX_BODY = 2064 * MIB
 MAX_QWEN_BODY = 4 * 1024 * MIB
 MAGIC = b"QALTKV01"
 HEADER = struct.Struct("<8sI")
@@ -102,7 +102,7 @@ class Snapshots:
                 raise ValueError("bad snapshot magic")
             m = json.loads(f.read(length))
             n, size = m["token_count"], m["bytes"]
-            if not (type(n) is int and 1 <= n <= 65536 and type(size) is int and
+            if not (type(n) is int and 1 <= n <= 1048576 and type(size) is int and
                     NATIVE.size+4*n <= size <= self.limit and type(m["created_ts"]) in (int, float)
                     and math.isfinite(m["created_ts"]) and m["created_ts"] > 0
                     and isinstance(m["label"], str) and len(m["label"]) <= 64

@@ -1,6 +1,7 @@
 #pragma once
 #include "async_disk.hpp"
 #include "expert_cache.hpp"
+#include <limits>
 namespace tc {
 using Tier=ExpertTier<N>;
 struct Striped {
@@ -30,10 +31,10 @@ struct Striped {
     }
     void enqueue(Layer& r,int id,int lane,Byte* dst){
         for(int k=0;k<count;k++)disks[k].enqueue(lane,r.start[k]+id*r.part[k],
-            DWORD(r.part[k]),dst+r.base[k]);
+            uint32_t(r.part[k]),dst+r.base[k]);
     }
     Byte* incoming[U]{},*destination[U]{};
-    // A queued miss is still cold even before a drive has issued ReadFile.
+    // A queued miss is still cold even before a drive has issued the read.
     bool needsRead[U]{};
     bool offload[K]{};
     int width=B,bypassed=0;
@@ -41,24 +42,22 @@ struct Striped {
     Byte* extraSlots=nullptr;
     int extraCount=0;
     uint64_t bypasses=0;
-    ~Striped(){if(streaming)std::fprintf(stderr,"admission_bypasses=%llu\n",bypasses);}
-    explicit Striped(Index& idx,Pool& gpu){
+    ~Striped(){if(streaming)std::fprintf(stderr,"admission_bypasses=%llu\n",(unsigned long long)bypasses);}
+    explicit Striped(Index& idx,Pool& gpu,int ramMiB=-1){
         size_t reserve=4*L;
         require(gpu.slots.size()>reserve,"stripe mode needs a larger cache");
         gpu.compact=true;
         for(auto& router:idx.router)gpu.rowBytes=std::max<size_t>(gpu.rowBytes,3*unit+router.bytes);
         size_t core=L*gpu.rowBytes;
         size_t ring=0;
-        if(GetEnvironmentVariableW(L"TC_ADMISSION",nullptr,0)){
+        if(qalt_os::env_has("TC_ADMISSION")){
             // A single scratch ring is safe across layers because selected.await
             // drains the previous layer before reserveSlot can run again.
             ring=K*12*MiB;
             streaming=gpu.data.ptr+core;
         }
-        char prefill[8]{};
-        auto len=GetEnvironmentVariableA("TC_PREFILL",prefill,sizeof prefill);
-        bool wide=len==1&&prefill[0]=='8';
-        if(wide||GetEnvironmentVariableW(L"TC_SPARK_TWO",nullptr,0)){
+        bool wide=qalt_os::env_str("TC_PREFILL")=="8";
+        if(wide||qalt_os::env_has("TC_SPARK_TWO")){
             // Reuse across layers only after the next router barrier.
             extraSlots=gpu.data.ptr+core+ring;
             extraCount=12;
@@ -68,19 +67,30 @@ struct Striped {
         size_t base=core+ring;
         uint64_t slice=(gpu.slots.size()*unit-base)/L/4096*4096;
         uint64_t total[maxDrives]{},largest=0;
-        char option[32]{};
-        auto opt=[&](const char* key,unsigned fallback){
-            DWORD n=GetEnvironmentVariableA(key,option,sizeof option);
-            require(n<sizeof option,"bad cache setting");
-            return n?unsigned(std::stoul(option)):fallback;
+        auto opt=[](const char* key,unsigned fallback){
+            auto option=qalt_os::env_str(key);
+            if(option.empty())return fallback;
+            auto n=std::stoul(option);
+            require(option.size()<32&&n<=std::numeric_limits<unsigned>::max(),"bad cache setting");
+            return unsigned(n);
         };
-        unsigned share=opt("TC_STRIPE_A_PERCENT",50),mb=opt("TC_RAM_MIB",0);
-        count=opt("TC_STRIPE_COUNT",2);
+        unsigned share=opt("TC_STRIPE_A_PERCENT",50);
+        unsigned mb=ramMiB==0?0:opt("TC_RAM_MIB",ramMiB<0?0:unsigned(ramMiB));
+        count=opt("TC_STRIPE_COUNT",qalt_os::env_has("TC_STRIPE_1")?2:1);
         require(count>=1&&count<=maxDrives&&mb<=45056,"bad stripe count or cache size");
+        std::wstring paths[maxDrives];
+        for(int i=0;i<count;i++){
+            auto key="TC_STRIPE_"+std::to_string(i);
+            paths[i]=qalt_os::env_wstr(key.c_str());
+            require(!paths[i].empty()&&paths[i].size()<2048,"missing or invalid stripe path");
+        }
+        // Two different shards can share a drive. Repeating the same file
+        // means a single full-width stripe, verified against its full size.
+        if(count==2&&paths[0]==paths[1])count=1;
         unsigned cumulative[maxDrives]{},sum=0;
         for(int i=0;i<count;i++){
             auto key="TC_STRIPE_PCT_"+std::to_string(i);
-            auto pct=opt(key.c_str(),count==1?100:i?100-share:share);
+            auto pct=count==1?100:opt(key.c_str(),i?100-share:share);
             require(pct>0&&pct<=100,"invalid stripe share");
             cumulative[i]=sum+=pct;
         }
@@ -135,20 +145,21 @@ struct Striped {
             width=std::min(B,int((slots+extraCount)/K));
         }
         stage=std::make_unique<Arena>(U*largest+4096,true);
-        for(int i=0;i<count;i++){
-            auto key=L"TC_STRIPE_"+std::to_wstring(i);
-            wchar_t path[2048]{};
-            DWORD n=GetEnvironmentVariableW(key.c_str(),path,2048);
-            require(n&&n<2048,"missing or invalid stripe path");
-            disks[i].open(path,total[i]);
-        }
+        for(int i=0;i<count;i++)disks[i].open(paths[i].c_str(),total[i]);
         gpu.slots.resize(reserve);
-        MEMORYSTATUSEX m{};m.dwLength=sizeof m;
         constexpr size_t margin=4096*MiB;
-        require(GlobalMemoryStatusEx(&m),"RAM query failed");
-        auto available=std::min(m.ullAvailPhys,m.ullAvailPageFile);
-        unsigned extra=opt("TC_PAGE_MIB",0);
+        unsigned extra=ramMiB==0?0:opt("TC_PAGE_MIB",0);
         require(extra<=10240,"pageable cache budget");
+#ifdef _WIN32
+        MEMORYSTATUSEX m{};m.dwLength=sizeof m;
+        auto availableHostBytes=[&]{
+            require(GlobalMemoryStatusEx(&m),"RAM query failed");
+            return std::min(m.ullAvailPhys,m.ullAvailPageFile);
+        };
+#else
+        auto availableHostBytes=qalt_os::host_mem_available_bytes;
+#endif
+        auto available=(mb||extra)?availableHostBytes():0;
         size_t budget=std::min<size_t>((mb+extra)*MiB,available>margin?available-margin:0);
         if(streaming||extraSlots)require(largest<=12*MiB,"expert too large for bypass ring");
         size_t allocated=0,pinned=0;
@@ -157,12 +168,14 @@ struct Striped {
             size_t count=std::min<size_t>(N,budget/L/r.bytes);
             if(count<K)break;
             size_t bytes=count*r.bytes;
-            require(GlobalMemoryStatusEx(&m),"RAM query failed");
-            if(std::min(m.ullAvailPhys,m.ullAvailPageFile)<margin+bytes)break;
+            if(availableHostBytes()<margin+bytes)break;
+#ifdef _WIN32
             // WDDM pinning can also consume commit. Keep the remainder
             // pageable when there is only enough commit for the backing store.
             if(m.ullAvailPageFile<margin+budget-allocated+bytes)tryPin=false;
-            r.first=std::min(count,mb*MiB/L/r.bytes);
+#endif
+            r.first=std::min<size_t>(count,mb*MiB/L/r.bytes);
+            if(!r.first){r.first=count;tryPin=false;} // pageable-only cache
             r.ram=std::make_unique<RamSlab>(r.first*r.bytes,tryPin);
             tryPin=r.ram->pinned;
             if(count>r.first)r.overflow=std::make_unique<RamSlab>((count-r.first)*r.bytes,false);
@@ -203,10 +216,9 @@ struct Striped {
         float tau=1,ram=1;
         Policy(){
             auto read=[](const char* name,float fallback){
-                char buf[32]{};
-                auto n=GetEnvironmentVariableA(name,buf,sizeof buf);
-                require(n<sizeof buf,"bad dynamic option");
-                return n?std::stof(buf):fallback;
+                auto buf=qalt_os::env_str(name);
+                require(buf.size()<32,"bad dynamic option");
+                return buf.empty()?fallback:std::stof(buf);
             };
             floor=int(read("TC_DYN_K",K));
             cap=int(read("TC_DYN_MAX_MISS",K));
@@ -283,20 +295,12 @@ struct Striped {
     // in either order. wait() also starts the next queued request.
     template<class Complete>
     void drain(int l,int lanes,cudaStream_t stream,Profile& profile,Complete complete){
-        unsigned pieces[U]{};
+        int pieces[U]{};
         auto& r=layers[l];
         while(pending()){
-            HANDLE events[maxDrives*AsyncDisk::depth];
-            int ids[maxDrives*AsyncDisk::depth],n=0;
-            for(int e=0;e<lanes;e++)for(int k=0;k<count;k++)if(disks[k].pending[e]){
-                ids[n]=e*maxDrives+k;
-                events[n++]=disks[k].requests[e].hEvent;
-            }
             auto start=Profile::Clock::now();
-            auto i=WaitForMultipleObjects(n,events,FALSE,INFINITE)-WAIT_OBJECT_0;
-            require(i<DWORD(n),"stripe wait failed");
-            int e=ids[i]/maxDrives,k=ids[i]%maxDrives;
-            disks[k].wait(e,DWORD(r.part[k]));
+            auto [k,e]=AsyncDisk::wait_any(disks,count,lanes);
+            disks[k].wait(e,uint32_t(r.part[k]));
             if(profile.row)profile.waits+=std::chrono::duration<double,std::milli>(Profile::Clock::now()-start).count();
             sendPart(l,e,stream,r.base[k],r.part[k]);
             if(++pieces[e]==count)complete(e);

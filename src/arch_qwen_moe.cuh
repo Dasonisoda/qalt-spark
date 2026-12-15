@@ -31,9 +31,8 @@ struct arch_qwen_moe final:ArchRunner {
     // Decode borrows the unused prefill workspace for per-row rollback.
     float* snapshots(){return (float*)(b+8);}
     void enableDraft(){
-        wchar_t dir[32768];
-        auto n=GetEnvironmentVariableW(L"TC_QWEN_MTP_DIR",dir,32768);
-        if(!n||n>=32768)return;
+        auto dir=envPath("TC_QWEN_MTP_DIR");
+        if(dir.empty()||dir.native().size()>=32768)return;
         try{
             mtp.reset(new Mtp(dir,gg,spec.max_ctx));
         }catch(const std::exception& err){
@@ -63,10 +62,9 @@ struct arch_qwen_moe final:ArchRunner {
             require(c.matrix[0].type==c.matrix[1].type,"mixed gate/up");
         }
         enableDraft();
-        size_t free,total,all=0;
-        check(cudaMemGetInfo(&free,&total));
-        MEMORYSTATUSEX ms{};ms.dwLength=sizeof(ms);
-        require(GlobalMemoryStatusEx(&ms),"host memory query failed");
+        size_t total,all=0;
+        size_t free=availableDeviceBytes(total);
+        auto available=qalt_os::host_mem_available_bytes();
         // After dense, 64K timeline, recurrent states and chunk rows.
         // Reserve a shared 2*Top staging ring, TC scratch and WDDM headroom.
         for(auto& c:cache)for(auto& w:c.matrix)all+=w.bytes;
@@ -77,19 +75,18 @@ struct arch_qwen_moe final:ArchRunner {
         staging.reset(new Arena(20*maxBytes));
         require(free>reserve,"insufficient free VRAM for Qwen");
         size_t g=std::min(gpu*MiB,free-reserve);
-        size_t h=std::min(host*MiB,size_t(ms.ullAvailPhys>5120*MiB?ms.ullAvailPhys-5120*MiB:0));
+        size_t h=std::min(host*MiB,size_t(available>5120*MiB?available-5120*MiB:0));
         // Keep a fixed hot prefix when mirroring the entire 40 GiB payload
         // would leave little working memory for Windows and the application.
-        if(ms.ullAvailPhys<all+12288*MiB&&g<all)h=std::min(h,std::max(all-g+all/512,all*448/512));
-        require(h>=all*10/512,"insufficient host RAM for Qwen staging");
+        if(available<all+12288*MiB&&g<all)h=std::min(h,std::max(all-g+all/512,all*448/512));
+        require(!host||h>=all*10/512,"insufficient host RAM for Qwen staging");
         ranks.resize(48*512);
         for(int l=0;l<48;l++)std::iota(ranks.begin()+l*512,ranks.begin()+(l+1)*512,0);
-        warm=GetEnvironmentVariableW(L"TC_PREWARM_RAM",nullptr,0)!=0;
-        wchar_t path[4096];
-        DWORD len=GetEnvironmentVariableW(L"TC_QWEN_RANK",path,4096);
-        if(warm&&len){
-            require(len<4096,"invalid rank path");
-            std::ifstream in{std::filesystem::path(path)};
+        warm=qalt_os::env_has("TC_PREWARM_RAM");
+        auto path=envPath("TC_QWEN_RANK");
+        if(warm&&!path.empty()){
+            require(path.native().size()<4096,"invalid rank path");
+            std::ifstream in{path};
             for(int& e:ranks)require(bool(in>>e),"invalid expert rank file");
         }
         for(int l=0;l<48;l++){
@@ -102,7 +99,7 @@ struct arch_qwen_moe final:ArchRunner {
         }
         auto start=std::chrono::steady_clock::now();
         std::future<void> init;
-        if(GetEnvironmentVariableW(L"TC_TENSOR_PREFILL",nullptr,0)){
+        if(qalt_os::env_has("TC_TENSOR_PREFILL")){
             tensor.reset(new Tensor);
             int device;check(cudaGetDevice(&device));
             init=std::async(std::launch::async,[this,device]{
@@ -136,7 +133,7 @@ struct arch_qwen_moe final:ArchRunner {
             for(int l=0;l<48;l++){
                 auto& c=cache[l];
                 Byte* mapped=nullptr;
-                check(cudaHostGetDevicePointer(&mapped,c.ram->ptr,0));
+                if(c.ram)check(cudaHostGetDevicePointer(&mapped,c.ram->ptr,0));
                 c.mapped=mapped;
                 for(int i=0;i<512;i++){
                     c.gpu.freq[ranks[l*512+i]]=i<32?8:i<96?4:i<c.capacity?1:0;
@@ -149,32 +146,33 @@ struct arch_qwen_moe final:ArchRunner {
             if(timer.enabled){
                 size_t lent=0;
                 for(auto& c:cache)lent+=c.borrowed.size()*c.bytes;
-                std::fprintf(stderr,"cache dedicated_bytes=%zu borrowed_kv_bytes=%zu protect_until=%zu\n",stats.gpu_bytes-lent,lent,exclusive);
+                std::fprintf(stderr,"cache dedicated_bytes=%zu borrowed_kv_bytes=%zu protect_until=%zu\n",size_t(stats.gpu_bytes-lent),lent,exclusive);
             }
         }
         gg.readBytes=0;
         double sec=std::chrono::duration<double>(std::chrono::steady_clock::now()-start).count();
-        std::fprintf(stderr,"timeline_bytes=%llu gpu_cache_mib=%llu ram_actual_mib=%llu gpu_experts=%llu host_experts=%llu prewarm_s=%.3f\n",
-            12ull*ctx*sizeof(PackedKV),stats.gpu_bytes/MiB,stats.host_bytes/MiB,stats.gpu_experts,stats.host_experts,warm?sec:0);
+        std::fprintf(stderr,"timeline_bytes=%zu gpu_cache_mib=%zu ram_actual_mib=%zu gpu_experts=%zu host_experts=%zu prewarm_s=%.3f\n",
+            size_t(12)*ctx*sizeof(PackedKV),size_t(stats.gpu_bytes/MiB),size_t(stats.host_bytes/MiB),
+            size_t(stats.gpu_experts),size_t(stats.host_experts),warm?sec:0);
         std::fflush(stderr);
         if(timer.enabled){
             size_t left,totalNow,dense=0;
-            check(cudaMemGetInfo(&left,&totalNow));
+            left=availableDeviceBytes(totalNow);
             for(auto& it:gg.weights)if(it.second.ptr&&(!gg.embedding||it.first!="token_embd.weight"))dense+=it.second.bytes;
             std::fprintf(stderr,"MiB total=%.3f free_before_staging=%.3f dense=%.3f timeline=%.3f workspace=%.3f memory=%.3f checkpoint=%.3f staging=%.3f reserve_incl_staging=%.3f tensor=%.3f metadata_output=%.3f logical_gpu_cache=%.3f free_after=%.3f host_available_before=%.3f\n",
               double(totalNow)/MiB,double(free)/MiB,double(dense)/MiB,12.*ctx*sizeof(PackedKV)/MiB,double(std::max(chunk*sizeof(Work),8*sizeof(Work)+size_t(7)*recurrent*4))/MiB,4.*recurrent/MiB,4.*recurrent/MiB,20.*maxBytes/MiB,double(reserve)/MiB,
               tensor?(10.*4*ffn*width+scratchRows*width*60.)/MiB:0.,
-              (8.*248320*4+sizeof(UnionPlan)+8*1025*sizeof(Winner)+8*24*maxSplits*sizeof(AttnPart)+chunk*(sizeof(KV)+sizeof(Candidates))+48*sizeof(Selection)+chunk*(10*sizeof(Pair)+sizeof(Routing)+4)+(address?24576*sizeof(Address):0))/MiB,double(stats.gpu_bytes)/MiB,double(left)/MiB,double(ms.ullAvailPhys)/MiB);
+              (8.*248320*4+sizeof(UnionPlan)+8*1025*sizeof(Winner)+8*24*maxSplits*sizeof(AttnPart)+chunk*(sizeof(KV)+sizeof(Candidates))+48*sizeof(Selection)+chunk*(10*sizeof(Pair)+sizeof(Routing)+4)+(address?24576*sizeof(Address):0))/MiB,double(stats.gpu_bytes)/MiB,double(left)/MiB,double(available)/MiB);
         }
         reset();
     }
     std::unique_ptr<Arena> staging;
-    bool trace=GetEnvironmentVariableW(L"TC_QWEN_TRACE",nullptr,0)!=0;
+    bool trace=qalt_os::env_has("TC_QWEN_TRACE");
     std::unique_ptr<Arena> address;
-    bool wyEnabled=!GetEnvironmentVariableW(L"TC_QWEN_SERIAL",nullptr,0);
-    bool adaptive=!GetEnvironmentVariableW(L"TC_QWEN_STATIC",nullptr,0);
-    bool direct=GetEnvironmentVariableW(L"TC_QWEN_DIRECT",nullptr,0)!=0;
-    bool reportHits=GetEnvironmentVariableW(L"TC_QWEN_HITS",nullptr,0)!=0;
+    bool wyEnabled=!qalt_os::env_has("TC_QWEN_SERIAL");
+    bool adaptive=!qalt_os::env_has("TC_QWEN_STATIC");
+    bool direct=qalt_os::env_has("TC_QWEN_DIRECT");
+    bool reportHits=qalt_os::env_has("TC_QWEN_HITS");
     std::unique_ptr<RamSlab> directory;
     RamSlab observations{48*8*sizeof(Feedback),true};
     Feedback* feedback=nullptr;
@@ -397,7 +395,7 @@ struct arch_qwen_moe final:ArchRunner {
             check(cudaEventRecord(copies[ci++],s));
         }
         uint64_t traffic[3]{};
-        bool enabled=GetEnvironmentVariableW(L"TC_QWEN_PROFILE",nullptr,0)!=0;
+        bool enabled=qalt_os::env_has("TC_QWEN_PROFILE");
         ~Timer(){for(auto e:copies)cudaEventDestroy(e);for(auto e:stamps)if(e)cudaEventDestroy(e);}
         void end(int i,cudaStream_t stream){
             if(!enabled)return;
@@ -475,7 +473,7 @@ struct arch_qwen_moe final:ArchRunner {
             }
         }
         drain();
-        if(timer.enabled)std::fprintf(stderr,"ple_lookup n=%d host_ms=%.4f aligned_bytes=%llu\n",count,Timer::now()-start,gg.readBytes-bytes);
+        if(timer.enabled)std::fprintf(stderr,"ple_lookup n=%d host_ms=%.4f aligned_bytes=%llu\n",count,Timer::now()-start,(unsigned long long)(gg.readBytes-bytes));
         // One contiguous upload. The logits arena is unused until the head.
         check(cudaMemcpyAsync(output.ptr,lookup.ptr,count*16*90,cudaMemcpyHostToDevice,stream));
         timer.end(14,stream);
@@ -1002,14 +1000,13 @@ struct arch_qwen_moe final:ArchRunner {
         require(cap==-2||warm,"Qwen masked prefill requires prewarming");
         if(tc&&!tensor)tensor.reset(new Tensor);
         // Leave GPU-only scheduling free of per-layer CPU barriers.
-        wchar_t value[32];
-        DWORD size=GetEnvironmentVariableW(L"TC_QWEN_PCIE_FRAC",value,32);
+        auto value=qalt_os::env_str("TC_QWEN_PCIE_FRAC");
         gpuPct=100;
-        if(p&&size){
-            require(size<32,"invalid PCIe fraction");
-            wchar_t* end=nullptr;
-            double f=std::wcstod(value,&end);
-            require(end!=value&&!*end&&f>=0&&f<=1,"invalid PCIe fraction");
+        if(p&&!value.empty()){
+            require(value.size()<32,"invalid PCIe fraction");
+            char* end=nullptr;
+            double f=std::strtod(value.c_str(),&end);
+            require(end!=value.c_str()&&!*end&&f>=0&&f<=1,"invalid PCIe fraction");
             gpuPct=int(f*100+.5);
             if(gpuPct<100&&address&&!hybrid)hybrid.reset(new Hybrid);
         }

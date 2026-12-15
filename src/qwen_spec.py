@@ -88,9 +88,8 @@ class Speculator:
         self.routes = c.c_uint64()
         self.mtp = self.status() > 0 and self.limit > 0
         self.start = self.hits.value, self.routes.value
-        if self.mtp and temp:
-            self.vocab = engine.draft_vocab
-            self.scores = np.empty(len(self.vocab), np.float32)
+        self.vocab = getattr(engine, "draft_vocab", None)
+        self.scores = np.empty(len(self.vocab), np.float32) if (self.mtp and temp and self.vocab is not None) else None
         self.logits = np.empty((8, len(engine.logits)), np.float32) if temp else None
         self.drafts = self.accepted = self.steps = self.emitted = 0
         self.lookup_n = self.mtp_calls = 0
@@ -111,17 +110,20 @@ class Speculator:
             confidence = c.c_float()
             for depth in range(min(cap, self.limit)):
                 t = self.lib.qalt_draft(self.ptr, draft[-1] if draft else token, depth,
-                                        self.scores.ctypes.data if self.temp else None, c.byref(confidence))
+                                        self.scores.ctypes.data if self.scores is not None else None, c.byref(confidence))
                 self.check(t >= 0)
                 self.mtp_calls += 1
                 if confidence.value < self.threshold:
                     break
-                if self.temp:
+                if self.temp and self.scores is not None:
                     q = np.zeros(self.logits.shape[1], np.float64)
                     q[self.vocab] = distribution(self.scores, self.temp, self.top_p)
                     qs.append(q)
                     t = draw(q)
-                draft.append(t)
+                    draft.append(t)
+                else:
+                    qs.append(None)
+                    draft.append(t)
         n = 1 + len(draft)
         choices = (c.c_int * n)()
         inputs = (c.c_int * n)(token, *draft)

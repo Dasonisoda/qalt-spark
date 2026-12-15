@@ -182,15 +182,14 @@ struct Draft {
     GraphSegment anchor,recurrent,seedGraph;
     int primed=-1,known=-1;
     const BF* w(size_t offset)const{return reinterpret_cast<const BF*>(deviceWeights+offset-4096);}
-    static std::filesystem::path path(const wchar_t* key){
-        wchar_t file[4096]{};
-        auto n=GetEnvironmentVariableW(key,file,4096);
-        require(n&&n<4096,"invalid EAGLE path");return file;
+    static std::filesystem::path path(const char* key){
+        auto file=envPath(key);
+        require(!file.empty()&&file.native().size()<4096,"invalid EAGLE path");return file;
     }
     Draft(const Byte* embedding,const Byte* head,const float* final,cudaStream_t s,bool shared=false):
         weights(WeightBytes,shared),deviceWeights(shared?nullptr:weights.ptr),
         embedding(embedding),head(head),final(final),stream(s){
-        auto file=path(L"TC_EAGLE");
+        auto file=path("TC_EAGLE");
         require(std::filesystem::file_size(file)==4096+WeightBytes,"wrong EAGLE checkpoint length");
         std::ifstream f(file,std::ios::binary);
         f.exceptions(std::ios::badbit|std::ios::failbit);
@@ -206,7 +205,7 @@ struct Draft {
             if(shared)std::memcpy(weights.ptr+at,buf.data(),n);
             else check(cudaMemcpy(weights.ptr+at,buf.data(),n,cudaMemcpyHostToDevice));
         }
-        auto list=path(L"TC_EAGLE_LIST");
+        auto list=path("TC_EAGLE_LIST");
         require(std::filesystem::file_size(list)==Short*4,"bad shortlist size");
         std::ifstream lf(list,std::ios::binary);
         std::vector<int> ids(Short);

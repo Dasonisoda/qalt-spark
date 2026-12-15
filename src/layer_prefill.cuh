@@ -43,17 +43,9 @@ __global__ void finishRows(Residual* r,Work* w,const Route* routes,bool capture)
 // its own QD3 as soon as a piece completes, independent of the other drive.
 template<class Done>
 void readPairs(Striped& pool,int n,Done done){
-    unsigned pieces[U]{};
+    int pieces[U]{};
     while(pool.pending()){
-        HANDLE events[Striped::maxDrives*AsyncDisk::depth];
-        int idx[Striped::maxDrives*AsyncDisk::depth],count=0;
-        for(int k=0;k<pool.count;k++)for(int i=0;i<n;i++)if(pool.disks[k].pending[i]){
-            idx[count]=Striped::maxDrives*i+k;
-            events[count++]=pool.disks[k].requests[i].hEvent;
-        }
-        auto j=WaitForMultipleObjects(count,events,FALSE,INFINITE)-WAIT_OBJECT_0;
-        require(j<DWORD(count),"prefill stripe wait failed");
-        int i=idx[j]/Striped::maxDrives,k=idx[j]%Striped::maxDrives;
+        auto [k,i]=AsyncDisk::wait_any(pool.disks,pool.count,n);
         auto& disk=pool.disks[k];
         disk.wait(i,disk.queue[i].bytes);
         if(++pieces[i]==pool.count)done(i);
@@ -63,9 +55,9 @@ inline void queuePair(Striped& pool,Striped::Layer& layer,int id,int i,Byte* ptr
     pool.enqueue(layer,id,i,ptr);
 }
 
-inline void prewarm(Twin& t,const wchar_t* path){
+inline void prewarm(Twin& t,const std::filesystem::path& path){
     auto start=Profile::Clock::now();
-    std::ifstream file(std::filesystem::path(path),std::ios::binary);
+    std::ifstream file(path,std::ios::binary);
     unsigned char header[36];
     constexpr unsigned char expected[]={'H','O','T','1',
         0x45,0x0e,0x06,0x6b,0x93,0xee,0x55,0x70,0xe6,0xf2,0x97,0x45,0x0c,0xdd,0xff,0x2b,
@@ -80,7 +72,7 @@ inline void prewarm(Twin& t,const wchar_t* path){
     auto epoch=++t.epoch;
     // Disjoint tiers extend the resident set. The per-layer quotas are
     // bounded by the actual allocation, including machines with less RAM.
-    const bool fill=GetEnvironmentVariableW(L"TC_FILL_CACHE",nullptr,0)!=0;
+    const bool fill=qalt_os::env_has("TC_FILL_CACHE");
     int nh=0,ng=0,h[L]{},g[L]{};
     size_t hostBytes=0,deviceBytes=0;
     struct Load {Byte *src,*dst; size_t bytes;};
@@ -115,7 +107,7 @@ inline void prewarm(Twin& t,const wchar_t* path){
         if(++used==U)flush();
     }
     flush();
-    if(GetEnvironmentVariableW(L"TC_TENSOR_PREFILL",nullptr,0)){
+    if(qalt_os::env_has("TC_TENSOR_PREFILL")){
         // Warm the fixed shared/router pool too. Do not charge the first
         // user prompt for a one-time shared weight transfer.
         for(int l=0;l<L;l++){
@@ -133,7 +125,7 @@ inline void prewarm(Twin& t,const wchar_t* path){
 // separately since it overlaps compute. Recycle markers at layer barriers.
 struct PrefillTimes {
     enum Stage {Embed,Dense,Attn,Shared,Expert,Wait,Head,Count};
-    bool enabled=GetEnvironmentVariableW(L"TC_PREFILL_PROFILE",nullptr,0)!=0;
+    bool enabled=qalt_os::env_has("TC_PREFILL_PROFILE");
     struct Stamp {cudaEvent_t e; Stage stage;};
     std::vector<Stamp> stamps;
     size_t used=0;
@@ -188,7 +180,7 @@ namespace tc {
 struct LayerPrefill {
     PrefillTimes times;
     static constexpr int lanes=8, wave=U/2;
-    bool tensor=GetEnvironmentVariableW(L"TC_TENSOR_PREFILL",nullptr,0)!=0;
+    bool tensor=qalt_os::env_has("TC_TENSOR_PREFILL");
     int capacity=tensor?CHUNK:256;
     int cap=-1;
     std::unique_ptr<TensorPrefill> tc;
@@ -200,13 +192,13 @@ struct LayerPrefill {
     std::unique_ptr<Arena> scratch;
     Byte* ring;
     Event consumed[lanes],stageFree[2];
-    bool zero=GetEnvironmentVariableW(L"TC_PREFILL_ZERO_SSD",nullptr,0)!=0;
+    bool zero=qalt_os::env_has("TC_PREFILL_ZERO_SSD");
     explicit LayerPrefill(Twin& t){
-        char option[16]{};
-        if(auto n=GetEnvironmentVariableA("TC_PREFILL_RAM_CAP",option,sizeof option)){
-            require(n<sizeof option,"invalid RAM cap");
+        auto option=qalt_os::env_str("TC_PREFILL_RAM_CAP");
+        if(!option.empty()){
+            require(option.size()<16,"invalid RAM cap");
             cap=std::stoi(option);
-            require(cap>=0&&cap<=N&&!zero&&GetEnvironmentVariableW(L"TC_PREWARM_RAM",nullptr,0),"invalid resident budget");
+            require(cap>=0&&cap<=N&&!zero&&qalt_os::env_has("TC_PREWARM_RAM"),"invalid resident budget");
             zero=true;
         }
         if(tensor)tc=std::make_unique<TensorPrefill>(t.compute.s,times);
@@ -319,7 +311,9 @@ struct LayerPrefill {
             }
         }
         if(tc){
-            for(auto& job:jobs)if(!job.tiles.empty()&&job.size()>=tc->threshold)
+            // Each active (token, slot) appears once, including singleton jobs.
+            // With fusion off, only an explicit threshold opts into scalar jobs.
+            for(auto& job:jobs)if(!job.tiles.empty()&&(tc->fusedLimit>0||job.size()>=tc->threshold))
                 job.map=tc->append(job.tiles.data(),job.size());
             tc->publish();
         }

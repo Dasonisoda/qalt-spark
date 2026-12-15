@@ -4,16 +4,17 @@
 namespace kvstate {
 constexpr int rewindRows=16; // terminal token replay + short template edits
 constexpr int maxRows=W+rewindRows;
-static_assert(L*maxRows*sizeof(FP8Row)+3*(rewindRows/2+1)*sizeof(Pair)<=sizeof(Timeline::selected));
+constexpr int ringLayers=L+3; // main L layers + 3 DSpark draft layers
+static_assert(ringLayers*maxRows*sizeof(FP8Row)+3*(rewindRows/2+1)*sizeof(Pair)<=sizeof(Timeline::selected));
 struct Header {
     uint32_t magic,version,quant,ctx,pos,floor;
     int rows()const{return std::min(int(pos),int(pos-floor)+W);}
     int pairs()const{return int((pos+1)/2-floor/2);}
-    size_t tail()const{return L*rows()*sizeof(FP8Row)+3*pairs()*sizeof(Pair);}
+    size_t tail()const{return ringLayers*rows()*sizeof(FP8Row)+3*pairs()*sizeof(Pair);}
     size_t size()const{return sizeof(Header)+pos*sizeof(int)+Banks::bytes(pos)+tail();}
 };
 static Header header(Decoder* d){
-    require(!d->t.poisoned&&(!d->draft||d->layer)&&!d->spark&&!d->dump&&!d->t.prof.events[0],"unsupported KV session");
+    require(!d->t.poisoned&&(!d->draft||d->layer)&&!d->dump&&!d->t.prof.events[0],"unsupported KV session");
     uint32_t quant=2166136261u;
     for(auto& layer:d->t.index.expert)for(auto& ref:layer)quant=(quant^ref.type)*16777619u;
     return {0x544c4151,1,quant,unsigned(d->maxCtx),unsigned(d->pos),
@@ -25,12 +26,12 @@ __global__ void pack(Timeline* kv,int end,int rows,int pairs){
     auto target=(int4*)kv->selected;
     int4* source;
     int n=sizeof(FP8Row)/16;
-    if(b<L*rows){
+    if(b<ringLayers*rows){
         int at=end-1-b%rows;
         source=(int4*)&kv->ring[b/rows][at%RING_CAP];
         target+=b*n;
     }else{
-        b-=L*rows;target+=L*rows*n;
+        b-=ringLayers*rows;target+=ringLayers*rows*n;
         n=sizeof(Pair)/16;
         int at=(end-1)/2-b%pairs;
         source=(int4*)&kv->prior[b/pairs][at%(RING_CAP/2)];
@@ -57,7 +58,7 @@ static void transfer(Decoder* d,Byte* host,Header h){
     if(h.pos){
         auto kv=d->timeline;
         if(restore)copy(kv->selected,h.tail());
-        pack<restore><<<L*h.rows()+3*h.pairs(),64,0,stream>>>(kv,h.pos,h.rows(),h.pairs());
+        pack<restore><<<ringLayers*h.rows()+3*h.pairs(),64,0,stream>>>(kv,h.pos,h.rows(),h.pairs());
         check(cudaGetLastError());
         if(!restore)copy(kv->selected,h.tail());
     }
@@ -107,11 +108,12 @@ extern "C" int decoder_kv_import(Decoder* d,const void* buf,size_t len){
             // host cache remains valid across timelines.
             d->pos=d->liveFloor=0;
             if(d->draft)d->draft->reset();
+            if(d->spark){d->sparkPos=-1;d->sparkSeededPos=-1;}
             d->trimCheckpoints(0);
             kvstate::transfer<true>(d,const_cast<Byte*>(ids)+h.pos*sizeof(int),h);
             std::copy(history.begin(),history.end(),d->history.begin());
             std::fill(d->history.begin()+h.pos,d->history.end(),-1);
-            d->pos=h.pos;d->liveFloor=h.floor;
+            d->restorePos(h.pos);d->liveFloor=h.floor;
         }catch(...){d->t.poisoned=true;throw;}
         return 0;
     }catch(const std::exception& e){why=e.what();return -1;}
@@ -131,7 +133,7 @@ extern "C" int decoder_set_policy(Decoder* d,int preset,int budget,int tensor){
                 (preset||(!tensor&&budget==-2)),"invalid policy");
         auto layer=d->layer.get();
         require((layer||budget==-2)&&(!tensor||(layer&&layer->tensor)),"prefill unavailable");
-        if(budget>=0)require(GetEnvironmentVariableW(L"TC_PREWARM_RAM",nullptr,0),"requires prewarm");
+        if(budget>=0)require(qalt_os::env_has("TC_PREWARM_RAM"),"requires prewarm");
         if(layer){
             if(!tensor&&layer->tc)d->parked=std::move(layer->tc);
             if(tensor&&d->parked)layer->tc=std::move(d->parked);

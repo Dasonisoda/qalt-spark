@@ -1,4 +1,7 @@
 #pragma once
+#include "platform.hpp"
+#include <algorithm>
+#include <vector>
 namespace tc {
 // Independent, non-destructive tiers. Slots touched by any position in
 // this window are protected until the following router synchronization.
@@ -53,9 +56,9 @@ struct RamSlab {
             if(status!=cudaErrorMemoryAllocation)check(status);
             cudaGetLastError();
         }
-        ptr=(Byte*)VirtualAlloc(nullptr,bytes,MEM_RESERVE|MEM_COMMIT,PAGE_READWRITE);
+        ptr=(Byte*)qalt_os::aligned_alloc_bytes(4096,bytes);
         require(ptr!=nullptr,"RAM cache commit failed");
     }
-    ~RamSlab(){if(pinned)cudaFreeHost(allocation);else VirtualFree(ptr,0,MEM_RELEASE);}
+    ~RamSlab(){if(pinned)cudaFreeHost(allocation);else qalt_os::aligned_free_bytes(ptr);}
 };
 }

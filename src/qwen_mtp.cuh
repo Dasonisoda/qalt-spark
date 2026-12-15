@@ -108,13 +108,10 @@ __global__ void draftRoute(Work* b,Routing* route){
 // The compact ring and the legacy 128-record ring use identical
 // admission semantics. Full residency bypasses the map completely.
 inline int draftCapacity(){
-    wchar_t value[16];
-    DWORD n=GetEnvironmentVariableW(L"TC_QWEN_MTP_CACHE",value,16);
-    if(!n)return 96;
-    require(n<16,"invalid draft cache size");
-    if(!std::wcscmp(value,L"512"))return 512;
-    if(!std::wcscmp(value,L"96"))return 96;
-    if(!std::wcscmp(value,L"128")||!std::wcscmp(value,L"1"))return 128;
+    auto value=qalt_os::env_str("TC_QWEN_MTP_CACHE");
+    if(value.empty()||value=="96")return 96;
+    if(value=="512")return 512;
+    if(value=="128"||value=="1")return 128;
     throw std::runtime_error("invalid draft cache size");
 }
 struct DraftCache {

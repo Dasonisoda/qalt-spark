@@ -1,13 +1,54 @@
 #include "twin.h"
 #include <math_constants.h>
 #include "compute.cuh"
+#include "platform.hpp"
+#include <algorithm>
 #include <chrono>
+#include <cstdint>
+#include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <memory>
 #include <string>
 #include <mutex>
 namespace tc {
 void check(cudaError_t e){if(e!=cudaSuccess)throw std::runtime_error(cudaGetErrorString(e));}
+inline std::filesystem::path envPath(const char* name){
+#ifdef _WIN32
+    return qalt_os::env_wstr(name);
+#else
+    return qalt_os::env_str(name);
+#endif
+}
+// Linux can reclaim file cache for an integrated GPU. The two figures
+// describe the same physical memory, so never add them together.
+inline size_t availableDeviceBytes(size_t& total){
+    size_t free;
+    check(cudaMemGetInfo(&free,&total));
+#ifdef __linux__
+    int device;
+    cudaDeviceProp props{};
+    check(cudaGetDevice(&device));
+    check(cudaGetDeviceProperties(&props,device));
+    if(props.integrated||qalt_os::env_has("QALT_UNIFIED_MEM"))
+        free=std::max(free,size_t(qalt_os::host_mem_available_bytes()));
+#endif
+    return free;
+}
+// Router results are awaited once per layer, so never yield or block the
+// waiting thread. Best effort: an existing context may keep its own flags.
+inline void spinSync(){
+    static std::once_flag once;
+    std::call_once(once,[]{
+        bool enabled=qalt_os::env_has("QALT_UNIFIED_MEM");
+#ifdef __linux__
+        enabled=true;
+#endif
+        if(!enabled||qalt_os::env_str("TC_SPIN_SYNC")=="0")return;
+        (void)cudaSetDeviceFlags(cudaDeviceScheduleSpin);
+        (void)cudaGetLastError();
+    });
+}
 struct Stream {
     cudaStream_t s{};
     Stream(){check(cudaStreamCreateWithFlags(&s,cudaStreamNonBlocking));}
@@ -88,7 +129,7 @@ struct Profile {
 struct Arena {
     Byte* ptr=nullptr;bool host;
     Arena(size_t size,bool cpu=false):host(cpu){
-        static const bool audit=std::getenv("TC_QWEN_ALLOC")!=nullptr;
+        static const bool audit=qalt_os::env_has("TC_QWEN_ALLOC");
         size_t before,total,after;
         if(audit)check(cudaMemGetInfo(&before,&total));
         if(cpu)check(cudaMallocHost(&ptr,size));else check(cudaMalloc(&ptr,size));
@@ -202,7 +243,7 @@ struct Twin {
     int cpuLimit=0;
     bool turbo=false;
     uint64_t routedHits=0,routedRam=0,routedCount=0;
-    bool mmq=GetEnvironmentVariableW(L"TC_MMQ",nullptr,0)!=0;
+    bool mmq=qalt_os::env_has("TC_MMQ");
     template<bool gate> void runExperts(int type,const Jobs& jobs,int start,int n,Work* w,cudaStream_t s){
         if(!mmq)return project<gate>(type,jobs,start,n,w,s);
         Group g{};
@@ -390,9 +431,10 @@ extern "C" ArchRunner* qalt_open(const char* arch,const char* model,const char* 
         const char* weights,const char* pack,const QaltIndex* index,int ctx,int gpu,int ram){
     try{
         why.clear();
-        require(arch&&model&&quant&&ctx>=1&&ctx<=65536&&gpu>=0&&ram>=0,"invalid model options");
+        require(arch&&model&&quant&&ctx>=1&&ctx<=1048576&&gpu>=0&&ram>=0,"invalid model options");
+        spinSync();
         if(std::strcmp(arch,"deepseek41")==0&&weights&&pack)
-            return new arch_deepseek41(model,quant,weights,pack,ctx,gpu);
+            return new arch_deepseek41(model,quant,weights,pack,ctx,gpu,ram);
         if(std::strcmp(arch,"qwen_moe")==0&&index)
             return new qw::arch_qwen_moe(model,quant,*index,ctx,gpu,ram);
         if(genericArch(arch)&&index&&index->pad==-2303)

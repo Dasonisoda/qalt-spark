@@ -4,11 +4,14 @@ import hashlib
 import json
 import os
 import struct
+import sys
 import text
 
 SHA = '450e066b93ee5570e6f297450cddff2be6c86d31fe3b0922a4d23d03dccee020'
 ROOT = text.ROOT
 COUNT = 40 * 384
+IS_WINDOWS = sys.platform == "win32" or os.name == "nt"
+CORE_LIB_NAME = "v5090_core.dll" if IS_WINDOWS else "libv5090_core.so"
 
 def training():
     raw = (ROOT/'eagle/corpus_general.jsonl').read_bytes()
@@ -33,7 +36,7 @@ def main():
         if key.startswith('TC_'):
             del os.environ[key]
     os.environ.update(env)
-    lib = c.CDLL(str(ROOT/'bin/v5090_core.dll'))
+    lib = c.CDLL(str(ROOT/'bin'/CORE_LIB_NAME))
     P, I, S = c.c_void_p, c.c_int, c.c_char_p
     for name, ret, args in [
             ('decoder_open_ctx', P, [S,S,I,S,I]), ('decoder_close', None, [P]),

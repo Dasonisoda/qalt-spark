@@ -33,14 +33,38 @@ __global__ void copyWindow(Timeline* kv,Snapshot* cp,int end){
         }
     }
 }
+// Load each BF16 weight once for up to M contiguous State rows. Every row
+// keeps dense(...,30)'s lane accumulation and warp reduction, bit for bit.
+template<int M>
+__global__ void denseBF16Batch(const Byte* p,const float* x,float* y,int n,int count){
+    constexpr int stride=sizeof(State)/sizeof(float);
+    int row=blockIdx.x*4+threadIdx.x/32,lane=threadIdx.x%32;
+    auto w=(const unsigned short*)p+row*n;
+    float z[M]{};
+    #pragma unroll 8
+    for(int i=lane;i<n;i+=32){
+        float a=__uint_as_float(unsigned(w[i])<<16);
+        #pragma unroll
+        for(int k=0;k<M;k++)if(k<count)z[k]=fmaf(a,x[k*stride+i],z[k]);
+    }
+    #pragma unroll
+    for(int k=0;k<M;k++)if(k<count){
+        float v=sum32(z[k]);
+        if(!lane)y[k*stride+row]=v;
+    }
+}
 struct Decoder {
-    std::unique_ptr<Spark> spark;
     std::unique_ptr<eagle::Draft> draft;
     std::unique_ptr<Arena> promptTaps;
 #ifdef TWIN_BLAS
     std::unique_ptr<Blas> blas;
 #endif
     Twin t;
+    // Spark borrows both Twin streams and must release its graphs first.
+    std::unique_ptr<Spark> spark;
+    int sparkSeededPos=-1,sparkPos=-1,sparkAnchor=-1,sparkCount=0;
+    int sparkOut[T]{};
+    float sparkConf[T]{};
     std::unique_ptr<LayerPrefill> layer;
     std::unique_ptr<TensorPrefill> parked;
     Arena quant{sizeof(Q81)*B*(32768/32)};
@@ -66,7 +90,7 @@ struct Decoder {
     // Only capture fixed addresses. KV lengths and absolute positions
     // change on every call and stay outside these width- and precision-specific graphs.
     GraphSegment prefix[2][B][L],suffix[2][B][L];
-    bool graphs=GetEnvironmentVariableW(L"TC_GRAPHS",nullptr,0)!=0;
+    bool graphs=qalt_os::env_has("TC_GRAPHS");
     EngramReads lookups;
     std::ofstream trace;
     std::filesystem::path tracePath;
@@ -75,6 +99,20 @@ struct Decoder {
     uint64_t firstRow[2]{},salts[2][4],prime[2][24],base[2][24];
     int pos=0,liveFloor=0;
     std::vector<int> history;
+    // Only committed rows advance the draft ring. All writes and the next
+    // proposal use the compute stream, so no extra host barrier is needed.
+    void seedSpark(State* row,int at,int rows=1){
+        require(at==sparkSeededPos+1&&(rows==1||rows==T),"DSpark seed out of sequence");
+        spark->seed(row,at,rows);
+        sparkSeededPos=at+rows-1;
+        sparkPos=-1;
+    }
+    int restorePos(int end){
+        // Both the live ring and Snapshot contain all L+3 layers.
+        sparkPos=-1;
+        sparkSeededPos=end-1;
+        return pos=end;
+    }
     void written(int end){
         // Include rejected verification rows and DSpark's padded T rows.
         liveFloor=std::max(liveFloor,end-(RING_CAP-W));
@@ -107,7 +145,7 @@ struct Decoder {
     void reset(){
         check(cudaStreamSynchronize(t.transfer));
         check(cudaStreamSynchronize(t.compute));
-        pos=liveFloor=0;trimCheckpoints(0);
+        liveFloor=0;restorePos(0);trimCheckpoints(0);
         if(draft)draft->reset();
         // Every KV, key, selection and even pair is written before use.
         logEngram();lookups.clear();
@@ -115,13 +153,13 @@ struct Decoder {
     int prepare(const int* ids,int n){
         int reuse=0;
         while(reuse<pos&&reuse<n-1&&history[reuse]==ids[reuse])++reuse;
-        if(reuse==pos)return pos;
+        if(reuse==pos)return restorePos(pos);
         // EAGLE also needs the previous verified hidden state, which
         // isn't in a target snapshot. Rebuild when re-entering its range.
         if(draft&&layer)draft->reset();
         if(!reuse||(draft&&!layer&&reuse<eagle::DraftLimit)){reset();return 0;}
         trimCheckpoints(reuse);
-        if(reuse>=liveFloor)return pos=reuse;
+        if(reuse>=liveFloor)return restorePos(reuse);
         if(checkpoints.empty()){reset();return 0;}
         auto& cp=checkpoints.back();
         if(draft&&!layer&&cp.end<eagle::DraftLimit){reset();return 0;}
@@ -130,7 +168,7 @@ struct Decoder {
         copyWindow<true><<<(L+3)*W+3,64,0,s>>>(timeline,(Snapshot*)snapshot.ptr,cp.end);
         check(cudaStreamSynchronize(s));
         liveFloor=cp.end;
-        return pos=cp.end;
+        return restorePos(cp.end);
     }
     std::mutex guard;
     Arena winners{B*sizeof(int),true},deviceWinners{B*sizeof(int)};
@@ -157,15 +195,15 @@ struct Decoder {
         }
         return buf->ptr;
     }
-    Decoder(const char* root,const char* pack,unsigned v,const char* capture,int ctx):t(root,v,256),maxCtx(ctx),store(ctx),history(ctx){
-        if(auto n=GetEnvironmentVariableW(L"TC_DUMP_HIDDEN",nullptr,0)){
-            std::vector<wchar_t> path(n);
-            require(GetEnvironmentVariableW(L"TC_DUMP_HIDDEN",path.data(),n)==n-1,"bad dump path");
-            dump=std::make_unique<HiddenWriter>(path.data());
-        }
+    Decoder(const char* root,const char* pack,unsigned v,const char* capture,int ctx,int ramMiB,
+            Spark::File* sparkFile,bool layerPrefill):
+        // A router and three shared matrices still need upload staging.
+        t(root,v,ramMiB==0?32:256),maxCtx(ctx),store(ctx),history(ctx){
+        auto path=qalt_os::env_wstr("TC_DUMP_HIDDEN");
+        if(!path.empty())dump=std::make_unique<HiddenWriter>(path.c_str());
         d=(State*)gpu.ptr;
 #ifdef TWIN_BLAS
-        if(GetEnvironmentVariableW(L"TC_BLAS",nullptr,0)){
+        if(qalt_os::env_has("TC_BLAS")){
             require(!graphs,"BLAS validation cannot use graphs");
             blas=std::make_unique<Blas>();
         }
@@ -173,7 +211,7 @@ struct Decoder {
         if(capture&&*capture){
             trace.exceptions(std::ios::badbit|std::ios::failbit);
             tracePath=std::filesystem::u8path(capture);
-            if(GetEnvironmentVariableW(L"TC_PROFILE",nullptr,0))t.prof.open(tracePath);
+            if(qalt_os::env_has("TC_PROFILE"))t.prof.open(tracePath);
             trace.open(tracePath/"first.ffn",std::ios::binary);
         }
         lookups.open();
@@ -201,18 +239,13 @@ struct Decoder {
             freqs[1][i]=float(pow(160000.,-i/32.)*(1-r+r/16));
         }
         for(int k=0;k<B;k++)check(cudaMemcpy(d[k].freq,freqs,sizeof freqs,cudaMemcpyHostToDevice));
-        if(GetEnvironmentVariableW(L"TC_MTP",nullptr,0)){
-            MEMORYSTATUSEX mem{};mem.dwLength=sizeof mem;
-            require(GlobalMemoryStatusEx(&mem)&&mem.ullAvailPhys>=20ull*1024*MiB,"MTP needs 20 GiB available after warm cache");
-            spark=std::make_unique<Spark>(pack,timeline,d,t.compute,t.transfer);
-        }
+        if(sparkFile)spark=std::make_unique<Spark>(*sparkFile,timeline,d,t.compute,t.transfer);
         t.index.read(ref("token_embd",13,D,V),embeddings.ptr);
         head=load("output",13,D,V);
         out_norm=(const float*)load("output_norm",0,D);
-        if(GetEnvironmentVariableW(L"TC_EAGLE",nullptr,0)){
-            require(!spark,"EAGLE and DSpark cannot share a session");
-            bool share=GetEnvironmentVariableW(L"TC_LAYER_PREFILL",nullptr,0)&&
-                       GetEnvironmentVariableW(L"TC_TENSOR_PREFILL",nullptr,0);
+        if(qalt_os::env_has("TC_EAGLE")){
+            bool share=qalt_os::env_has("TC_LAYER_PREFILL")&&
+                       qalt_os::env_has("TC_TENSOR_PREFILL");
             draft=std::make_unique<eagle::Draft>(embeddings.ptr,head,out_norm,t.compute.s,share);
         }
         for(int l=0;l<L;l++){
@@ -241,13 +274,12 @@ struct Decoder {
             }
         }
         {
-            t.stripe=std::make_unique<Striped>(t.index,t.gpu);
-            if(GetEnvironmentVariableW(L"TC_CPU_WORKER",nullptr,0)){
+            t.stripe=std::make_unique<Striped>(t.index,t.gpu,ramMiB);
+            auto setting=qalt_os::env_str("TC_CPU_WORKER");
+            if(!setting.empty()){
                 require(!t.stripe->layers[0].host.empty(),"worker needs RAM cache");
-                char setting[16]{};
-                auto n=GetEnvironmentVariableA("TC_CPU_WORKER",setting,sizeof setting);
-                require(n>0&&n<sizeof setting,"bad CPU worker setting");
-                t.adaptive=std::string(setting)=="auto";
+                require(setting.size()<16,"bad CPU worker setting");
+                t.adaptive=setting=="auto";
                 t.cpuLimit=t.adaptive?1:std::stoi(setting);
                 require(t.cpuLimit>=1&&t.cpuLimit<=3,"bad CPU worker count");
                 t.cpuData=std::make_unique<Arena>(((B+3)*D+6*H)*4,true);
@@ -256,20 +288,21 @@ struct Decoder {
                     (float*)t.cpuData->ptr+(B+3)*D,t.mmq);
             }
         }
-        if(GetEnvironmentVariableW(L"TC_LAYER_PREFILL",nullptr,0)){
-            require(!spark&&!dump&&!t.mmq&&!t.prof.events[0]&&!t.cpuLimit,"unsupported layer prefill configuration");
+        if(layerPrefill){
+            require(!dump&&!t.mmq&&!t.prof.events[0]&&!t.cpuLimit,"unsupported layer prefill configuration");
             if(draft)promptTaps=std::make_unique<Arena>(DraftTail*2*D*sizeof(float));
             layer=std::make_unique<LayerPrefill>(t);
+            if(spark)promptTaps=std::make_unique<Arena>(layer->capacity*sizeof(State::taps));
             if(draft&&layer->tc){
                 static_assert(eagle::WeightBytes<=TensorPrefill::spaceBytes);
                 draft->stageWeights(layer->tc->space.ptr);
             }
         }
-        wchar_t manifest[2048]{};
-        auto length=GetEnvironmentVariableW(L"TC_PREWARM_RAM",manifest,2048);
-        require(length<2048,"bad manifest path");
-        if(length)prewarm(t,manifest);
-        size_t free,total;check(cudaMemGetInfo(&free,&total));
+        auto manifest=envPath("TC_PREWARM_RAM");
+        require(manifest.native().size()<2048,"bad manifest path");
+        if(!manifest.empty())prewarm(t,manifest);
+        size_t total;
+        size_t free=availableDeviceBytes(total);
         std::fprintf(stderr,"gpu_cache_mib=%u free_vram_mib=%zu\n",v,free/MiB);
         size_t routed=0;
         for(auto& r:t.stripe->layers)routed+=r.entries.size()*r.bytes;
@@ -277,7 +310,7 @@ struct Decoder {
             ctx,size_t(v*MiB/unit)*unit,routed,sizeof(Timeline)+Banks::bytes(ctx),sizeof(NVRow)*(ctx+3*(ctx/2)),
             sizeof(IndexKey)*(ctx+3*(ctx/2)),sizeof(Timeline::ring),sizeof(Timeline::prior),sizeof(Timeline::selected),
             sizeof(Timeline::indexScores),sizeof(State),B,sizeof(AttentionScratch),sizeof(Snapshot));
-        require(free>=(GetEnvironmentVariableW(L"TC_ROOMY",nullptr,0)?576:1536)*MiB,"insufficient VRAM headroom");
+        require(free>=(qalt_os::env_has("TC_ROOMY")?576:1536)*MiB,"insufficient VRAM headroom");
     }
     ~Decoder(){
         logEngram();
@@ -292,7 +325,8 @@ struct Decoder {
     }
     void logEngram(){
         std::fprintf(stderr,"engram_reads=%llu engram_hits=%llu engram_extra_probes=%llu engram_coalesced=%llu\n",
-                     lookups.reads,lookups.hits,lookups.probes,lookups.merged);
+                     (unsigned long long)lookups.reads,(unsigned long long)lookups.hits,
+                     (unsigned long long)lookups.probes,(unsigned long long)lookups.merged);
         lookups.reads=lookups.hits=lookups.probes=lookups.merged=0;
     }
     void project(const Byte* w,const float* x,float* y,int n,int m,int q=13){
@@ -339,6 +373,19 @@ struct Decoder {
         else if(rows<=5)denseGroup<5><<<m/4,128,0,t.compute>>>(w,x,y,n,rows,q==113);
         else denseGroup<B><<<m/4,128,0,t.compute>>>(w,x,y,n,rows,q==113);
     }
+    void projectBF16(const Byte* w,const float* x,float* y,int n,int m,int rows){
+#ifdef TWIN_BLAS
+        if(blas){
+            constexpr int stride=sizeof(State)/sizeof(float);
+            for(int k=0;k<rows;k++)project(w,x+k*stride,y+k*stride,n,m,30);
+            return;
+        }
+#endif
+        if(rows==1)project(w,x,y,n,m,30);
+        else if(rows==2)denseBF16Batch<2><<<m/4,128,0,t.compute>>>(w,x,y,n,rows);
+        else if(rows<=4)denseBF16Batch<4><<<m/4,128,0,t.compute>>>(w,x,y,n,rows);
+        else denseBF16Batch<B><<<m/4,128,0,t.compute>>>(w,x,y,n,rows);
+    }
     void attention(int l,const Block& b,int rows,int tail=0,PrefillTimes* pf=nullptr){
         auto s=t.compute.s;
         auto freq=d->freq[l>=2];
@@ -361,33 +408,38 @@ struct Decoder {
         int at=pos+tail,src=l<8?0:l<14?1:l<20?2:3;
         rotate<<<dim3(64,rows),512,0,s>>>(d->q,freq,at,0,false,nullptr,nullptr,stride);
         rotate<<<dim3(1,rows),512,0,s>>>(d->key,freq,at,1,false,timeline->ring[l],nullptr,stride,1,at);
-        for(int i=0;i<rows;i++){
-            auto d=this->d+i;int pos=at+i;
-            int ratio=l<20?2:1;
-            int nc=l<2?0:(pos+1)/ratio;
-            if(b.ck){
-                project(b.ck,d->x,d->c,D,HD,30);
-                if(b.cg){
-                    project(b.cg,d->x,d->g,D,HD,30);
-                    pool<<<1,HD,0,s>>>(d,timeline,src,pos/2,pos%2==0);
+        const int ratio=l<20?2:1;
+        if(b.ck){
+            projectBF16(b.ck,d->x,d->c,D,HD,rows);
+            if(b.cg)projectBF16(b.cg,d->x,d->g,D,HD,rows);
+            for(int i=0;i<rows;i++){
+                auto d=this->d+i;int pos=at+i;
+                int nc=(pos+1)/ratio;
+                if(b.cg)pool<<<1,HD,0,s>>>(d,timeline,src,pos/2,pos%2==0);
+                if((pos+1)%ratio)continue;
+                auto row=&store.banks.longkv[src][nc-1];
+                norm<<<1,256,0,s>>>(d->c,b.cn,HD);
+                if(b.ik){
+                    auto key=store.banks.indexKeys[src][nc-1].x;
+                    project(b.ik,d->c,key,HD,128,30);
+                    norm<<<1,256,0,s>>>(key,b.ikNorm,128);
+                    indexRound<<<1,128,0,s>>>(key,freq,(nc-1)*ratio);
                 }
-                if((pos+1)%ratio==0){
-                    auto row=&store.banks.longkv[src][nc-1];
-                    norm<<<1,256,0,s>>>(d->c,b.cn,HD);
-                    if(b.ik){
-                        auto key=store.banks.indexKeys[src][nc-1].x;
-                        project(b.ik,d->c,key,HD,128,30);
-                        norm<<<1,256,0,s>>>(key,b.ikNorm,128);
-                        indexRound<<<1,128,0,s>>>(key,freq,(nc-1)*ratio);
-                    }
-                    rotate<<<1,512,0,s>>>(d->c,freq,(nc-1)*ratio,2,false,nullptr,row);
-                }
+                rotate<<<1,512,0,s>>>(d->c,freq,(nc-1)*ratio,2,false,nullptr,row);
             }
-            if(nc>512&&b.iq){
-                project(b.iq,d->qr,d->indexQ[0],1280,4096,30);
-                project(b.iw,d->x,d->indexWeights,D,32,30);
-                indexRound<<<32,128,0,s>>>(d->indexQ[0],freq,pos);
-                selectRows(d,timeline,l,src,pos,nc,s);
+        }
+        // All keys are published above. Each query scores only its own first
+        // nc keys, and a later row always writes at or beyond that count.
+        if(b.iq){
+            int first=0;
+            while(first<rows&&(at+first+1)/ratio<=TOP)first++;
+            if(int n=rows-first){
+                auto q=d+first;
+                projectBF16(b.iq,q->qr,q->indexQ[0],1280,4096,n);
+                projectBF16(b.iw,q->x,q->indexWeights,D,32,n);
+                indexRound<<<dim3(32,n),128,0,s>>>(q->indexQ[0],freq,at+first,stride);
+                for(int i=first;i<rows;i++)
+                    selectRows(d+i,timeline,l,src,at+i,(at+i+1)/ratio,s);
             }
         }
         decodeAttention(d,timeline,at,l,src,std::min(W,at+1),l<2?0:(at+1)/(l<20?2:1),
@@ -475,10 +527,10 @@ struct Decoder {
             window.run(t,d,l,count,reports);
             expand<<<dim3(20,count),256,0,s>>>(d->h,&d->b,d->ff,sizeof(State)/4);
             if(l>=37&&(spark||(draft&&l<39)||(dump&&dump->multi&&predict)))
-                for(int i=0;i<count;i++)tap_mean<<<20,256,0,s>>>(d+i,l-37);
+                tap_mean<<<dim3(D/256,count),256,0,s>>>(d,d->taps+(l-37)*D,sizeof(State)/sizeof(float));
         }
-        if(spark)for(int j=0;j<count;j++)spark->seed(d+j,pos+j);
         stats[0]=window.unique;stats[1]=window.reused;stats[2]=window.avoided;
+        if(spark&&!predict)for(int i=0;i<count;i++)seedSpark(d+i,pos+i);
         if(!predict&&!draft){check(cudaStreamSynchronize(s));pos+=count;return count;}
         for(int i=0;i<count;i++){
             collapse<<<20,256,0,s>>>(d[i].h,&d[i].b,d[i].x);
@@ -511,6 +563,7 @@ struct Decoder {
             if(output[i]==1||(i+1<count&&output[i]!=tokens[i+1]))break;
         }
         if(scoreOnly)kept=1;
+        if(spark)for(int i=0;i<kept;i++)seedSpark(d+i,pos+i);
         if(draft)for(int i=0;i<kept;i++)draft->commit(d+i,pos+i,tokens[i]);
         if(dump)for(int i=0;i<kept;i++)dump->append(d+i,tokens[i],output[i]);
         pos+=kept;return kept;
@@ -579,6 +632,8 @@ struct Decoder {
                 }
                 pf.mark(s,PrefillTimes::Dense);
                 layer->run(t,l,count,reports,stats,capture);
+                if(spark&&l>=37)
+                    tap_mean<<<dim3(D/256,count),256,0,s>>>(layer->r,(float*)promptTaps->ptr+(l-37)*D,3*D);
                 if(seed&&(l==37||l==38))
                     promptTap<<<dim3(D/256,seed),256,0,s>>>(layer->r+count-seed,(float*)promptTaps->ptr+(l-37)*D);
                 if(capture){
@@ -593,6 +648,16 @@ struct Decoder {
                     };
                     if(!pos)record(trace,0);
                     if(n==count)record(last,count-1);
+                }
+            }
+            if(spark){
+                static_assert(T<=B);
+                for(int i=0;i<count;){
+                    int rows=count-i>=T?T:1;
+                    check(cudaMemcpy2DAsync(d->taps,sizeof(State),promptTaps->ptr+i*sizeof(State::taps),
+                        sizeof(State::taps),sizeof(State::taps),rows,cudaMemcpyDeviceToDevice,s));
+                    seedSpark(d,pos+i,rows);
+                    i+=rows;
                 }
             }
             if(seed&&layer->tc)draft->stageWeights(layer->tc->space.ptr);
@@ -618,7 +683,7 @@ struct Decoder {
         if(trace.is_open())trace.close();
         pf.mark(s,PrefillTimes::Head);pf.flush(s,true);
         savedPrompt=true;
-        if(!logitsSaved&&GetEnvironmentVariableW(L"TC_LOGITS",nullptr,0)&&!tracePath.empty()){
+        if(!logitsSaved&&qalt_os::env_has("TC_LOGITS")&&!tracePath.empty()){
             check(cudaMemcpy(staging.ptr,d->head,V*4,cudaMemcpyDeviceToHost));
             std::ofstream f(tracePath/"first_logits.f32",std::ios::binary);
             f.write((char*)staging.ptr,V*4);
@@ -659,9 +724,10 @@ struct Decoder {
                 if(l==L-1)trace.close();
             }
             expand<<<20,256,0,s>>>(d->h,&d->b,d->ff);
-            if(l>=37&&(spark||(draft&&l<39)||(dump&&dump->multi&&predict)))tap_mean<<<20,256,0,s>>>(d,l-37);
+            if(l>=37&&(spark||(draft&&l<39)||(dump&&dump->multi&&predict)))
+                tap_mean<<<D/256,256,0,s>>>(d,d->taps+(l-37)*D,sizeof(State)/sizeof(float));
         }
-        if(spark)spark->seed(d,pos);
+        if(spark)seedSpark(d,pos);
         ++pos;
         if(!predict&&!draft){check(cudaStreamSynchronize(s));t.prof.flush(pos-1,out);return -2;}
         collapse<<<20,256,0,s>>>(d->h,&d->b,d->x);
@@ -676,7 +742,7 @@ struct Decoder {
         check(cudaMemcpyAsync(winners.ptr,&d->winner,sizeof(int),cudaMemcpyDeviceToHost,s));
         check(cudaStreamSynchronize(s));
         t.prof.flush(pos-1,out);
-        if(!logitsSaved&&GetEnvironmentVariableW(L"TC_LOGITS",nullptr,0)&&!tracePath.empty()){
+        if(!logitsSaved&&qalt_os::env_has("TC_LOGITS")&&!tracePath.empty()){
             check(cudaMemcpy(staging.ptr,d->head,V*4,cudaMemcpyDeviceToHost));
             std::ofstream f(tracePath/"first_logits.f32",std::ios::binary);
             f.write((char*)staging.ptr,V*4);
@@ -692,32 +758,62 @@ struct Decoder {
 extern "C" Decoder* decoder_open(const char* path,const char* pack,unsigned v,const char* capture){
     return decoder_open_ctx(path,pack,v,capture,CTX);
 }
-extern "C" Decoder* decoder_open_ctx(const char* path,const char* pack,unsigned v,const char* capture,int ctx){
+static Decoder* openDecoder(const char* path,const char* pack,unsigned v,const char* capture,int ctx,int ramMiB){
     try{
         why.clear();require(ctx>=1&&ctx<=CTX&&path&&pack&&v>=192,"invalid decoder arguments");
-        check(cudaSetDevice(0));size_t free,total;check(cudaMemGetInfo(&free,&total));
-        const size_t reserve=(GetEnvironmentVariableW(L"TC_MTP",nullptr,0)?7736-9*(SLOTS-sparkSlots())*mxsize/MiB:6124)
-            +(GetEnvironmentVariableW(L"TC_LAYER_PREFILL",nullptr,0)?220:4)
-            +(GetEnvironmentVariableW(L"TC_TENSOR_PREFILL",nullptr,0)?1060:0)
+        spinSync();
+        check(cudaSetDevice(0));
+        size_t total;
+        size_t free=availableDeviceBytes(total);
+        std::unique_ptr<Spark::File> sparkFile;
+        if(qalt_os::env_has("TC_MTP")){
+            require(!qalt_os::env_has("TC_EAGLE"),"EAGLE and DSpark cannot share a session");
+            sparkFile=std::make_unique<Spark::File>();
+        }
+        // qalt_open supplies a RAM budget and uses the layer-prefill ABI.
+        // The legacy decoder_open_ctx (-1) can still prefill via step/window.
+        bool layerPrefill=qalt_os::env_has("TC_LAYER_PREFILL")||(sparkFile&&ramMiB>=0);
+        size_t sparkBytes=0;
+        if(sparkFile){
+            sparkBytes=sparkFile->deviceBytes();
+            if(layerPrefill)sparkBytes+=(qalt_os::env_has("TC_TENSOR_PREFILL")?CHUNK:256)*sizeof(State::taps);
+            bool unified=qalt_os::env_has("QALT_UNIFIED_MEM");
+#ifdef __linux__
+            int integrated=0;
+            check(cudaDeviceGetAttribute(&integrated,cudaDevAttrIntegrated,0));
+            unified=unified||integrated;
+#endif
+            if(unified)sparkBytes+=sparkFile->hostBytes();
+            else require(qalt_os::host_mem_available_bytes()>=sparkFile->hostBytes()+4096*MiB,
+                         "insufficient host memory for DSpark");
+        }
+        const size_t reserve=6124+(sparkBytes+MiB-1)/MiB
+            +(layerPrefill?220:4)
+            +(qalt_os::env_has("TC_TENSOR_PREFILL")?1060:0)
             +32+(Banks::bytes(ctx)+MiB-1)/MiB
-            +(GetEnvironmentVariableW(L"TC_EAGLE",nullptr,0)?
-                (GetEnvironmentVariableW(L"TC_TENSOR_PREFILL",nullptr,0)&&
-                 GetEnvironmentVariableW(L"TC_LAYER_PREFILL",nullptr,0)?24:192):0)
-            +(GetEnvironmentVariableW(L"TC_BLAS",nullptr,0)?2920:0)
-            -(GetEnvironmentVariableW(L"TC_ROOMY",nullptr,0)?940:0);
+            +(qalt_os::env_has("TC_EAGLE")?
+                (qalt_os::env_has("TC_TENSOR_PREFILL")&&
+                 qalt_os::env_has("TC_LAYER_PREFILL")?24:192):0)
+            +(qalt_os::env_has("TC_BLAS")?2920:0)
+            -(qalt_os::env_has("TC_ROOMY")?940:0);
         require(free/MiB>=reserve+4096,"insufficient free VRAM for attention and cache");
+#ifdef _WIN32
         // WDDM can report a transient, reduced local budget on first use.
         // Probe only the already affordable working set, then size from
         // the refreshed CUDA budget. Never assume the adapter is exclusive.
-        if(GetEnvironmentVariableW(L"TC_TENSOR_PREFILL",nullptr,0)&&
+        if(qalt_os::env_has("TC_TENSOR_PREFILL")&&
            free/MiB<reserve+16500&&total/MiB>=reserve+16500){
             { Arena probe(6144*MiB); }
-            check(cudaMemGetInfo(&free,&total));
+            free=availableDeviceBytes(total);
             require(free/MiB>=reserve+4096,"insufficient refreshed VRAM budget");
         }
-        v=std::min(v,unsigned(free/MiB-reserve));
-        return new Decoder(path,pack,v,capture,ctx);
+#endif
+        v=unsigned(std::min<size_t>(v,free/MiB-reserve));
+        return new Decoder(path,pack,v,capture,ctx,ramMiB,sparkFile.get(),layerPrefill);
     }catch(const std::exception& e){why=e.what();return nullptr;}
+}
+extern "C" Decoder* decoder_open_ctx(const char* path,const char* pack,unsigned v,const char* capture,int ctx){
+    return openDecoder(path,pack,v,capture,ctx,-1);
 }
 extern "C" int decoder_eval(Decoder* d,const int* ids,int n,float* logits){
     try{
@@ -811,9 +907,9 @@ extern "C" int decoder_self(Decoder* d,int last,int n,int layers,float cutoff,in
 }
 extern "C" int decoder_draft(Decoder* d,int last,int n,int* ids,float* conf,uint64_t* bytes){
     try{
-        why.clear();require(d&&d->spark&&ids&&conf&&bytes&&last>=0&&last<V&&n>0&&(n<=T||(n<=7&&GetEnvironmentVariableW(L"TC_SPARK_TWO",nullptr,0))),"bad DSpark arguments");
+        why.clear();require(d&&d->spark&&ids&&conf&&bytes&&last>=0&&last<V&&n>0&&(n<=T||(n<=7&&qalt_os::env_has("TC_SPARK_TWO"))),"bad DSpark arguments");
         std::lock_guard<std::mutex> lock(d->guard);
-        require(!d->t.poisoned&&d->pos>0&&d->pos+n<d->maxCtx,"bad MTP position");
+        require(!d->t.poisoned&&d->pos>0&&d->pos+n<d->maxCtx&&d->sparkSeededPos==d->pos-1,"bad MTP position");
         check(cudaSetDevice(0));
         auto before=d->spark->transferred;
         d->written(d->pos+T+(n>T?4:0));

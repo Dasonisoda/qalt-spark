@@ -9,18 +9,16 @@ struct EngramReads {
     uint64_t start=0,rowsCount=0;
     unsigned width=0;
     void open(){
-        auto setting=[](const wchar_t* key){
-            DWORD n=GetEnvironmentVariableW(key,nullptr,0);
-            require(n>1&&n<=32768,"missing Engram descriptor");
-            std::vector<wchar_t> value(n);
-            require(GetEnvironmentVariableW(key,value.data(),n)==n-1,"bad Engram descriptor");
-            return std::wstring(value.data());
+        auto setting=[](const char* key){
+            auto value=qalt_os::env_wstr(key);
+            require(!value.empty()&&value.size()<32768,"missing Engram descriptor");
+            return value;
         };
-        auto path=setting(L"TC_ENGRAM_PATH");
-        auto size=std::stoull(setting(L"TC_ENGRAM_SIZE"));
-        auto kind=std::stoull(setting(L"TC_ENGRAM_KIND"));
-        start=std::stoull(setting(L"TC_ENGRAM_OFFSET"));
-        rowsCount=std::stoull(setting(L"TC_ENGRAM_ROWS"));
+        auto path=setting("TC_ENGRAM_PATH");
+        auto size=std::stoull(setting("TC_ENGRAM_SIZE"));
+        auto kind=std::stoull(setting("TC_ENGRAM_KIND"));
+        start=std::stoull(setting("TC_ENGRAM_OFFSET"));
+        rowsCount=std::stoull(setting("TC_ENGRAM_ROWS"));
         require(kind==11||kind==20,"unsupported Engram type");
         width=kind==11?110:144;
         require(start&&start<size&&rowsCount&&rowsCount<=(size-start)/width,"bad Engram extent");
@@ -78,9 +76,9 @@ struct EngramReads {
             std::memcpy(stage.ptr+i*row,stage.ptr+duplicate[i]*row,row);
         }else if(file.pending[i]){
             auto off=address[i];
-            bool blocked=profile.events[0]&&!HasOverlappedIoCompleted(&file.requests[i]);
+            bool blocked=profile.events[0]&&!file.completed(i);
             auto t=Profile::Clock::now();
-            file.wait(i,DWORD(off%4096+width),true);
+            file.wait(i,uint32_t(off%4096+width),true);
             if(blocked)profile.engramWait+=std::chrono::duration<double,std::milli>(Profile::Clock::now()-t).count();
             auto& hit=slot(off);
             occupied+=!hit.offset;

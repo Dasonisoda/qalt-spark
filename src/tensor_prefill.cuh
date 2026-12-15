@@ -1,4 +1,5 @@
 #pragma once
+#include <type_traits>
 #include <cublas_v2.h>
 namespace tc {
 // Overlay the two phases of a row. The FFN input is written into dead
@@ -76,6 +77,49 @@ __global__ void scatterTC(Work* w,const float* x,const RowMap* map){
     // Disjoint slots, deterministic weighted reduction in finishRows.
     w[map?map[j].pos:j].parts[(map?map[j].slot:K)*D+i]=x[j*D+i];
 }
+__global__ void gatherQ81TC(const Work* w,const RowMap* map,Q81* x){
+    int j=blockIdx.y,b=blockIdx.x*8+threadIdx.x/32;
+    pack32(w[map[j].pos].x+b*32,x+j*(D/32)+b);
+}
+// One output row per warp. Adjacent CTAs process different token strips
+// of the same four rows so the compressed weights can stay in cache.
+template<int Q,bool Gate,int TM>
+__global__ void fusedExpertTC(const Byte* p,const Byte* up,const Q81* x,float* hidden,
+                              Work* w,const RowMap* map,int n){
+    constexpr int width=Gate?D:H;
+    int row=blockIdx.y*4+threadIdx.x/32,lane=threadIdx.x%32;
+    int first=blockIdx.x*TM,count=n-first;
+    x+=first*(width/32)+lane/4;
+    float acc[TM]{};
+    [[maybe_unused]] float upAcc[TM]{};
+    // Unroll only the token loop to keep one pair of IntTiles live.
+    // Gate and up share the same eight activation bytes.
+    #pragma unroll 1
+    for(int b=0;b<width/256;b++){
+        int index=row*(width/256)+b;
+        auto v=ints<Q>(p,index,lane);
+        [[maybe_unused]] IntTile u;
+        if constexpr(Gate)u=ints<Q>(up,index,lane);
+        #pragma unroll
+        for(int k=0;k<TM;k++)if(k<count){
+            const auto& q=x[k*(width/32)+8*b];
+            acc[k]+=dotQ<Q>(v,q,lane);
+            if constexpr(Gate)upAcc[k]+=dotQ<Q>(u,q,lane);
+        }
+    }
+    #pragma unroll
+    for(int k=0;k<TM;k++)if(k<count){
+        int j=first+k;
+        float v=sum32(acc[k]);
+        if constexpr(Gate){
+            float a=fminf(10.f,v),u=fminf(10.f,fmaxf(-10.f,sum32(upAcc[k])));
+            if(!lane)hidden[j*H+row]=a*u/(1.f+expf(-a));
+        }else if(!lane){
+            auto dst=map[j];
+            w[dst.pos].parts[dst.slot*D+row]=v;
+        }
+    }
+}
 __global__ void rankTC(Work* w,const float* bias,Route* routes,const Byte* mask){
     auto scores=w[blockIdx.x].score;
     for(int i=threadIdx.x;i<N;i+=blockDim.x){
@@ -101,7 +145,7 @@ __global__ void compressTC(PrefillRow* t,Timeline* kv,int src,int pos,bool save)
 }
 __global__ void scoresTC(const PrefillRow* t,Timeline* kv,int src,int pos,int ratio,int l,float* scores,int stride){
     int r=blockIdx.x*4+threadIdx.x/32,lane=threadIdx.x%32;
-    pos+=blockIdx.y;t+=blockIdx.y;scores+=blockIdx.y*stride;
+    pos+=blockIdx.y;t+=blockIdx.y;scores+=size_t(blockIdx.y)*stride;
     int count=(pos+1)/ratio;
     if(count<=TOP||r>=count)return;
     if(l>20&&count>KEEP_BLOCKS*BLOCK_KEYS&&!kv->candidates[pos%CHUNK][r/BLOCK_KEYS]){
@@ -122,8 +166,8 @@ __global__ void blocksTC(const float* scores,float* out,int stride,int pos){
     int j=blockIdx.y,b=blockIdx.x*256+threadIdx.x,first=b*BLOCK_KEYS,count=pos+j+1;
     if(first>=count)return;
     float peak=-CUDART_INF_F;
-    for(int i=first;i<min(first+BLOCK_KEYS,count);i++)peak=fmaxf(peak,scores[j*stride+i]);
-    out[j*(CTX/BLOCK_KEYS)+b]=first+BLOCK_KEYS>=count?CUDART_INF_F:peak;
+    for(int i=first;i<min(first+BLOCK_KEYS,count);i++)peak=fmaxf(peak,scores[size_t(j)*stride+i]);
+    out[size_t(j)*(CTX/BLOCK_KEYS)+b]=first+BLOCK_KEYS>=count?CUDART_INF_F:peak;
 }
 constexpr int Span=W+TOP;
 __global__ void packKVTC(const Timeline* kv,int pos,int l,int src,__half* out,int width){
@@ -167,16 +211,24 @@ struct TensorPrefill {
     // 300 MiB Engram weights + 24 MiB packed input at the largest chunk.
     static constexpr size_t spaceBytes=324*MiB;
     Arena space{spaceBytes},mapping{CHUNK*K*sizeof(RowMap)},hostMap{CHUNK*K*sizeof(RowMap),true};
-    int mapped=0,threshold=8;
+    int mapped=0,threshold=1,fusedLimit=16;
     cublasHandle_t blas{};
     cudaStream_t s;
     PrefillTimes& times;
     static void ok(cublasStatus_t x){require(x==CUBLAS_STATUS_SUCCESS,"prefill cuBLAS status "+std::to_string(int(x)));}
     TensorPrefill(cudaStream_t stream,PrefillTimes& pf):s(stream),times(pf){
-        char val[12]{};
-        if(auto n=GetEnvironmentVariableA("TC_PREFILL_THRESHOLD",val,sizeof val)){
-            require(n<sizeof val,"invalid threshold");threshold=std::stoi(val);
+        auto val=qalt_os::env_str("TC_PREFILL_THRESHOLD");
+        if(!val.empty()){
+            require(val.size()<12,"invalid threshold");threshold=std::stoi(val);
             require(threshold>=1&&threshold<=U*B,"invalid threshold");
+        }
+        if(qalt_os::env_str("TC_FUSED_PREFILL")=="0")fusedLimit=0;
+        else{
+            val=qalt_os::env_str("TC_FUSED_PREFILL_MAX");
+            if(!val.empty()){
+                fusedLimit=std::stoi(val);
+                require(fusedLimit>=1&&fusedLimit<=CHUNK,"invalid fused prefill limit");
+            }
         }
         ok(cublasCreate(&blas));ok(cublasSetStream(blas,s));
         // Resolve the lazy cuBLAS kernels at model load, before first TTFT.
@@ -200,7 +252,7 @@ struct TensorPrefill {
     template<class T>
     void gemm(const T* a,const T* b,float* c,int m,int n,int k,int ldc,int groups=1){
         float one=1,zero=0;
-        constexpr auto dtype=std::is_same_v<T,__half>?CUDA_R_16F:CUDA_R_16BF;
+        constexpr auto dtype=(std::is_same<T,__half>::value)?CUDA_R_16F:CUDA_R_16BF;
         times.startGemm(s);
         if(groups==1)ok(cublasGemmEx(blas,CUBLAS_OP_T,CUBLAS_OP_N,m,n,k,&one,a,dtype,k,b,dtype,k,&zero,
             c,CUDA_R_32F,ldc,CUBLAS_COMPUTE_32F,CUBLAS_GEMM_DEFAULT));
@@ -208,7 +260,7 @@ struct TensorPrefill {
             b,dtype,k*groups,k,&zero,c,CUDA_R_32F,ldc,m,groups,CUBLAS_COMPUTE_32F,CUBLAS_GEMM_DEFAULT));
         // The smaller BF16 significand can change which gates saturate.
         // Retain first-order rounding residuals for BF16 expert products.
-        if constexpr(std::is_same_v<T,__nv_bfloat16>){
+        if constexpr(std::is_same<T,__nv_bfloat16>::value){
             for(int i=0;i<2;i++)ok(cublasGemmEx(blas,CUBLAS_OP_T,CUBLAS_OP_N,m,n,k,&one,
                 a+(i?m*k:0),dtype,k,b+(i?0:n*k),dtype,k,&one,c,CUDA_R_32F,ldc,CUBLAS_COMPUTE_32F,CUBLAS_GEMM_DEFAULT));
         }
@@ -237,9 +289,10 @@ struct TensorPrefill {
     void publish(){
         if(mapped)check(cudaMemcpyAsync(mapping.ptr,hostMap.ptr,mapped*sizeof(RowMap),cudaMemcpyHostToDevice,s));
     }
-    template<class T=__half>
+    // Explicit precision requests always use the tensor-core implementation.
+    template<class T>
     void expert(const Byte* const* p,int gate,int down,const RowMap* map,int n,Work* w){
-        constexpr int limbs=std::is_same_v<T,__nv_bfloat16>?2:1;
+        constexpr int limbs=(std::is_same<T,__nv_bfloat16>::value)?2:1;
         auto a=(T*)space.ptr,b=a+limbs*2*H*D;
         auto c=(float*)(b+limbs*D*CHUNK);
         gatherTC<<<dim3(D/256,n),256,0,s>>>(w->x,b,D,map);
@@ -249,6 +302,39 @@ struct TensorPrefill {
         dequant(p[2],nullptr,a,down,H*D);
         gemm(a,b,c,D,n,H,D);
         scatterTC<<<dim3(D/256,n),256,0,s>>>(w,c,map);
+    }
+    static bool fusedType(int q){
+        return q==13||q==16||q==17||q==18||q==19||q==22||q==29;
+    }
+    template<bool Gate,int TM>
+    void fusedProject(int type,const Byte* p,const Byte* up,const Q81* x,float* hidden,
+                      Work* w,const RowMap* map,int n){
+        dim3 grid((n+TM-1)/TM,(Gate?H:D)/4);
+        switch(type){
+#define FUSED(Q) case Q: fusedExpertTC<Q,Gate,TM><<<grid,128,0,s>>>(p,up,x,hidden,w,map,n);break
+            FUSED(13);FUSED(16);FUSED(17);FUSED(18);FUSED(19);FUSED(22);FUSED(29);
+#undef FUSED
+            default:throw std::runtime_error("unsupported fused prefill type");
+        }
+    }
+    template<int TM>
+    void fusedExpert(const Byte* const* p,int gate,int down,const RowMap* map,int n,Work* w){
+        // Gate/up retires on s before quantRows reuses the larger Q81 buffer.
+        static_assert(D>=H&&D%256==0&&H%256==0);
+        static_assert(CHUNK*((D/32)*sizeof(Q81)+H*sizeof(float))<=spaceBytes);
+        auto x=(Q81*)space.ptr;
+        auto hidden=(float*)(x+n*(D/32));
+        gatherQ81TC<<<dim3(D/256,n),256,0,s>>>(w,map,x);
+        fusedProject<true,TM>(gate,p[0],p[1],x,hidden,nullptr,nullptr,n);
+        quantRows<<<dim3(H/256,n),256,0,s>>>(hidden,x,H,H);
+        fusedProject<false,TM>(down,p[2],nullptr,x,nullptr,w,map,n);
+    }
+    void expert(const Byte* const* p,int gate,int down,const RowMap* map,int n,Work* w){
+        if(!map||n>fusedLimit||!fusedType(gate)||!fusedType(down))
+            return expert<__half>(p,gate,down,map,n,w);
+        if(n<=4)fusedExpert<4>(p,gate,down,map,n,w);
+        else if(n<=8)fusedExpert<8>(p,gate,down,map,n,w);
+        else fusedExpert<16>(p,gate,down,map,n,w);
     }
     template<class Block>
     void attention(int l,const Block& b,int pos,int n,PrefillRow* t,Timeline* kv,const Banks& banks,
@@ -296,10 +382,14 @@ struct TensorPrefill {
             project(b.iq,t->qr,t->indexQ[0],1280,4096,n,30);
             project(b.iw,t->x,t->indexWeights,D,32,n,30);
             indexRound<<<dim3(32,n),128,0,s>>>(t->indexQ[0],freq,pos,stridePF);
-            for(int i=0;i<n;i+=512){
-                int z=std::min(n-i,512),count=(pos+i+z)/ratio;
+            constexpr int idxStep = (spaceBytes / (sizeof(float) * (size_t(CTX) + size_t(CTX / BLOCK_KEYS)))) < 512
+                ? int(spaceBytes / (sizeof(float) * (size_t(CTX) + size_t(CTX / BLOCK_KEYS))))
+                : 512;
+            static_assert(idxStep >= 1);
+            for(int i=0;i<n;i+=idxStep){
+                int z=std::min(n-i,idxStep),count=(pos+i+z)/ratio;
                 if(count<=TOP)continue;
-                auto scores=(float*)space.ptr,blocks=scores+512*CTX;
+                auto scores=(float*)space.ptr,blocks=scores+size_t(idxStep)*CTX;
                 scoresTC<<<dim3((count+3)/4,z),128,0,s>>>(t+i,kv,src,pos+i,ratio,l,scores,count);
                 if(l==20&&count>KEEP_BLOCKS*BLOCK_KEYS){
                     blocksTC<<<dim3((count+2047)/2048,z),256,0,s>>>(scores,blocks,count,pos+i);

@@ -50,7 +50,7 @@ struct GGUF {
         require(poolBytes>0,"empty dense directory");
         dense.emplace_back(new Arena(poolBytes));
         auto cursor=dense.front()->ptr;
-        for(int f=0;f<2;f++)disk[f].open(idx.paths[f],idx.sizes[f]);
+        for(int f=0;f<2;f++)if(idx.sizes[f])disk[f].open(idx.paths[f],idx.sizes[f]);
         for(int i=0;i<idx.count;i++){
             auto& t=idx.tensors[i];
             require(t.file>=0&&t.file<2&&t.offset<=idx.sizes[t.file]&&t.size<=idx.sizes[t.file]-t.offset,
@@ -118,10 +118,10 @@ struct GGUF {
         size_t bytes=((off%4096)+n+4095)&~size_t(4095);
         require(lane>=0&&lane<pleLanes&&bytes<=(lane<lanes?stride:8192),"invalid GGUF read");
         readBytes+=bytes;
-        disk[file].start(lane,off&~4095ull,DWORD(bytes),buffer(lane));
+        disk[file].start(lane,off&~4095ull,uint32_t(bytes),buffer(lane));
     }
     Byte* finish(int file,uint64_t off,size_t n,int lane){
-        disk[file].wait(lane,DWORD(n+off%4096),true);
+        disk[file].wait(lane,uint32_t(n+off%4096),true);
         return buffer(lane)+off%4096;
     }
 };
@@ -148,12 +148,14 @@ template<int Experts,int Top> struct ExpertCache {
         for(int i=0;i<3;i++){bytes+=(part[i]=matrix[i].bytes/Experts);}
         capacity=int(std::min<size_t>(Experts,g/bytes));
         gpu.slots.resize(capacity);
-        host.slots.resize(std::max<size_t>(Top,std::min<size_t>(mirror?Experts:Experts-capacity,h/bytes)));
+        if(h)host.slots.resize(std::max<size_t>(Top,std::min<size_t>(mirror?Experts:Experts-capacity,h/bytes)));
         fixed=std::min(capacity,Experts-int(host.size()));
         host.aging=true;
         if(capacity)dev.reset(new Arena(capacity*bytes));
-        ram.reset(new RamSlab(host.size()*bytes,true));
-        require(ram->pinned,"cannot pin expert cache, reduce ram_mib");
+        if(!host.empty()){
+            ram.reset(new RamSlab(host.size()*bytes,true));
+            require(ram->pinned,"cannot pin expert cache, reduce ram_mib");
+        }
     }
     // Read independent aligned GGUF ranges in file order. Assign disjoint
     // destinations before issuing I/O. Each matrix is read only once.
@@ -228,21 +230,23 @@ template<int Experts,int Top> struct ExpertCache {
             if(promote){
                 s=gpu.put(ids[i],epoch);resident++;
                 stats.gpu_experts++;stats.gpu_bytes+=bytes;
-            }else if(miss[i]){
+            }else if(miss[i]&&!host.empty()){
                 TwinResult r{};
                 slots[i]=host.put(ids[i],epoch,&r);
                 if(!r.evictions){stats.host_bytes+=bytes;stats.host_experts++;}
             }
             auto dst=out[i]=promote?dev->ptr+s*bytes:stage+i*bytes;
-            auto src=ram->ptr+(promote?0:slots[i])*bytes;
+            // Without host backing, stream cold experts from the existing
+            // aligned GGUF read lanes into the device staging ring.
+            auto src=slots[i]<0?nullptr:ram->ptr+slots[i]*bytes;
             if(miss[i])for(int j=0;j<3;j++){
                 auto& w=matrix[j];
                 auto p=gg.finish(w.file,w.offset+ids[i]*part[j],part[j],3*i+j);
-                if(promote)check(cudaMemcpyAsync(dst,p,part[j],cudaMemcpyHostToDevice,dma));
-                else std::memcpy(src,p,part[j]);
-                src+=part[j];dst+=part[j];
+                if(!src)check(cudaMemcpyAsync(dst,p,part[j],cudaMemcpyHostToDevice,dma));
+                else{std::memcpy(src,p,part[j]);src+=part[j];}
+                dst+=part[j];
             }
-            if(!promote)check(cudaMemcpyAsync(out[i],ram->ptr+slots[i]*bytes,bytes,cudaMemcpyHostToDevice,dma));
+            if(slots[i]>=0)check(cudaMemcpyAsync(out[i],ram->ptr+slots[i]*bytes,bytes,cudaMemcpyHostToDevice,dma));
         }
     }
 };

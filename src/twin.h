@@ -1,10 +1,14 @@
 #pragma once
 #include <stdint.h>
 #include <stddef.h>
+#ifdef _WIN32
 #ifdef TWIN_BUILD
 #define TWIN_API __declspec(dllexport)
 #else
 #define TWIN_API __declspec(dllimport)
+#endif
+#else
+#define TWIN_API __attribute__((visibility("default")))
 #endif
 #ifdef __cplusplus
 extern "C" {

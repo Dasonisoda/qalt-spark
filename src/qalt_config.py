@@ -1,7 +1,9 @@
 """Local configuration. Only an explicit, trusted qalt.json may supply commands."""
 import json
 import math
+import os
 import re
+import sys
 from pathlib import Path
 if __package__:
     from .qalt_index import GENERIC_ARCHES
@@ -9,6 +11,7 @@ else:
     from qalt_index import GENERIC_ARCHES
 
 ROOT = Path(__file__).resolve().parents[1]
+IS_WINDOWS = sys.platform == "win32" or os.name == "nt"
 
 
 def _path(value):
@@ -25,16 +28,32 @@ def deepseek(entry):
     pack = _path(entry["pack_dir"]) if custom else aux.with_name(aux.name.replace("IQ1_M",entry["quant"]))
     tok = _path(entry["tokenizer_dir"]) if "tokenizer_dir" in entry else pack/"tokenizer"
     eagle = entry.get("eagle_path",None if custom or entry["quant"]=="IQ2_XXS" else legacy["eagle_path"])
+    dspark = entry.get("dspark_path")
     return dict(pack=pack, aux=_path(entry["aux_dir"]) if "aux_dir" in entry else pack if custom else aux,
                 tokenizer=tok, template=_path(entry["chat_template"]) if "chat_template" in entry else tok/"chat_template.jinja",
-                eagle=_path(eagle) if eagle else None)
+                eagle=_path(eagle) if eagle else None,
+                dspark=_path(dspark) if dspark else None)
 
 
 def letters(values):
-    if not isinstance(values, list) or len(values) > 4 or not all(
-            isinstance(v, str) and re.fullmatch("[a-zA-Z]:", v) for v in values):
-        raise ValueError("expected up to four drive letters, e.g. X:,Y:")
-    result = [v.upper() for v in values]
+    if not isinstance(values, list) or len(values) > 4:
+        raise ValueError("expected up to four drives, e.g. X:,Y: on Windows or / on Linux")
+    if IS_WINDOWS:
+        if not all(isinstance(v, str) and re.fullmatch("[a-zA-Z]:", v) for v in values):
+            raise ValueError("expected up to four drive letters, e.g. X:,Y:")
+        result = [v.upper() for v in values]
+        if len(set(result)) != len(result):
+            raise ValueError("duplicate drive")
+        return result
+    # Linux: accept mount points / absolute paths (single NVMe is typically ["/"]
+    # or []). Empty list means "use the pack volume".
+    result = []
+    for v in values:
+        if not isinstance(v, str) or not v.strip() or "\0" in v:
+            raise ValueError("expected up to four mount points, e.g. / or /mnt/nvme")
+        # Normalize: "/" stays "/", otherwise strip trailing slash.
+        norm = v if v == "/" else v.rstrip("/")
+        result.append(norm)
     if len(set(result)) != len(result):
         raise ValueError("duplicate drive")
     return result
@@ -70,8 +89,8 @@ def load(path=ROOT / "qalt.json"):
             raise ValueError("invalid model entry")
         arch, quant = entry.get("arch"), entry.get("quant")
         if arch == "deepseek41" and quant in ("IQ1_M","IQ2_XS","IQ2_XXS"):
-            for key in ("pack_dir","base_file","engram_path","tokenizer_dir","chat_template","aux_dir","eagle_path","expert_rank"):
-                if key in entry and not (key == "eagle_path" and entry[key] is None):
+            for key in ("pack_dir","base_file","engram_path","tokenizer_dir","chat_template","aux_dir","eagle_path","dspark_path","expert_rank"):
+                if key in entry and entry[key] is not None:
                     _path(entry[key])
             if quant == "IQ2_XXS" and "pack_dir" not in entry:
                 raise ValueError("pack_dir required for "+model_id)
@@ -130,7 +149,7 @@ def load(path=ROOT / "qalt.json"):
                 raise ValueError(f"{key} needs a command argument list")
     idle = cfg["idle_unload_min"]
     if not (isinstance(cfg["host"], str) and cfg["host"] and
-            type(cfg["ctx"]) is int and 1 <= cfg["ctx"] <= 65536 and
+            type(cfg["ctx"]) is int and 1 <= cfg["ctx"] <= 1048576 and
             type(cfg["auto_load"]) is bool and type(idle) in (int, float) and
             math.isfinite(idle) and idle >= 0 and
             type(cfg["vram_guard_mib"]) is int and cfg["vram_guard_mib"] >= 0 and
@@ -156,6 +175,14 @@ def percentages(weights):
     return shares
 
 
+def _volume_of(resolved):
+    """Platform-stable volume key: drive letter on Windows, anchor on Linux."""
+    resolved = Path(resolved).resolve()
+    if IS_WINDOWS:
+        return (resolved.drive or str(resolved.anchor)).upper()
+    return str(resolved.anchor) or "/"
+
+
 def storage_layout(pack, fallback):
     """The pack manifest owns the layout. Multiple files may share a volume."""
     path = pack / "model.json"
@@ -163,10 +190,13 @@ def storage_layout(pack, fallback):
     stripes = [v for k, v in sorted(meta.get("external", {}).items()) if re.fullmatch(r"stripe\d+", k)]
     weights = {}
     for entry in stripes:
-        drive = (pack / entry["name"]).resolve().drive.upper()
+        drive = _volume_of(pack / entry["name"])
         weights[drive] = weights.get(drive, 0) + entry["size"]
     if not weights:
-        weights = dict.fromkeys(fallback or [pack.resolve().drive.upper()], 1)
+        if fallback:
+            weights = dict.fromkeys(fallback, 1)
+        else:
+            weights = {_volume_of(pack): 1}
     size = meta.get("core_bytes", 0) + sum(e["size"] for e in stripes)
     return list(zip(weights, percentages(weights.values()))), size
 

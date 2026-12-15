@@ -5,6 +5,8 @@
 !/CONTRIBUTING.md
 !/README.md
 !/README_KO.md
+!/SPARK_PORT.md
+!/ENGINEERING_LOG.md
 !/.gitattributes
 !/requirements.txt
 !/setup.ps1
@@ -13,10 +15,13 @@
 !/.github/ISSUE_TEMPLATE/*.md
 !/build.cmd
 !/build_linux.sh
+!/build_spark.sh
 !/qalt.cmd
 !/qalt-*.cmd
+!/qalt-spark.sh
 !/qalt-tray.vbs
 !/qalt.example.json
+!/qalt.spark.example.json
 !/pack_iq2.py
 !/attach_mtp.py
 !/rebuild.py
@@ -76,6 +81,7 @@ __pycache__/
 *.pdb
 *.obj
 *.dll
+*.so
 *.exe
 *.lib
 *.exp

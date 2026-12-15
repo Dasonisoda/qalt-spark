@@ -210,6 +210,8 @@ def prefix_hash(path, length):
 def pack(folder, a, b, ratio):
     folder, a, b = [p.resolve() for p in (folder,a,b)]
     check(all(not p.is_relative_to(folder) for p in (a,b)), 'output inside input directory')
+    # Single-NVMe: --out-a and --out-b may share one folder/filesystem.
+    # The two stripe files have distinct names, so one directory is safe.
     paths, md, eg, entries, groups = inspect(folder)
     dse = metadata(md,eg['rows'])
     layers, count = len(groups), md['deepseek41.expert_count']
@@ -315,10 +317,19 @@ def pack(folder, a, b, ratio):
 def main(args):
     p = argparse.ArgumentParser(prog='qalt_pack.py pack-deepseek',description=__doc__)
     for flag in ('--shards','--out-a','--out-b'):
-        p.add_argument(flag,required=True,type=Path)
+        p.add_argument(flag,required=False,type=Path)
+    p.add_argument('--single-drive',action='store_true',
+                   help='single-NVMe mode: reuse --out-a for both stripes')
     p.add_argument('--ratio',default='61:39')
     opts = p.parse_args(args)
     try:
+        if opts.single_drive:
+            if not opts.shards or not (opts.out_a or opts.out_b):
+                p.error('--single-drive needs --shards and --out-a (or --out-b)')
+            single = opts.out_a or opts.out_b
+            opts.out_a = opts.out_b = single
+        if not opts.shards or not opts.out_a or not opts.out_b:
+            p.error('--shards, --out-a and --out-b are required (or use --single-drive)')
         pack(opts.shards,opts.out_a,opts.out_b,list(map(int,opts.ratio.split(':'))))
     except (ValueError,KeyError,EOFError,OSError,struct.error) as exc:
         p.error(str(exc))

@@ -1,0 +1,46 @@
+{
+  "host": "127.0.0.1",
+  "port": 8089,
+  "preset": "fast",
+  "prefill_mode": "full",
+  "ctx": 1048576,
+  "auto_load": true,
+  "idle_unload_min": 20,
+  "drives": [],
+  "vram_guard_mib": 4096,
+  "hooks": {},
+  "default_model": "deepseek-v4.1-flash-1214-iq2-xxs",
+  "models": {
+    "deepseek-v4.1-flash-1214-iq2-xxs": {
+      "arch": "deepseek41",
+      "quant": "IQ2_XXS",
+      "pack_dir": "models/ds1214",
+      "stripe_ratio": [
+        50,
+        50
+      ],
+      "tokenizer_dir": "models/ds1214/tokenizer",
+      "chat_template": "models/ds1214/tokenizer/chat_template.jinja",
+      "eagle_path": null,
+      "dspark_path": null,
+      "dspark_dk": 3,
+      "prompt_lookup": true,
+      "mtp_max": 0,
+      "spec_min_p": 0.55,
+      "fill_expert_cache": true,
+      "gpu_mib": 100352,
+      "ram_mib": 0
+    },
+    "local-gguf": {
+      "arch": "generic_gguf",
+      "quant": "Q4_K_M",
+      "kv_type": "int8",
+      "shards": [
+        "models/your-model.gguf"
+      ],
+      "preset": "fast",
+      "gpu_mib": 98304,
+      "ram_mib": 0
+    }
+  }
+}

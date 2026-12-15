@@ -1,9 +1,9 @@
 #pragma once
 struct arch_deepseek41 final:ArchRunner {
     Decoder* d;
-    arch_deepseek41(const char* m,const char* q,const char* w,const char* p,int ctx,int gpu):
+    arch_deepseek41(const char* m,const char* q,const char* w,const char* p,int ctx,int gpu,int ram):
         ArchRunner(m,q,{"deepseek41",m,q,tc::L,tc::D,tc::N,tc::K,tc::H,tc::H,V,ctx}),
-        d(decoder_open_ctx(w,p,gpu,"",ctx)){require(d!=nullptr,why);
+        d(openDecoder(w,p,gpu,"",ctx,ram)){require(d!=nullptr,why);
         stats.kv_bytes=sizeof(Timeline)+Banks::bytes(ctx);
         initial=requested();
         d->t.turbo=(!std::strcmp(q,"IQ2_XS")||!std::strcmp(q,"IQ2_XXS"))&&d->layer&&d->t.stripe->extraCount>0;
@@ -33,14 +33,32 @@ struct arch_deepseek41 final:ArchRunner {
     int status(uint64_t* hits,uint64_t* routes)const{
         if(hits)*hits=d->t.routedHits;
         if(routes)*routes=d->t.routedCount;
+        if(d->spark&&d->layer)return d->pos>0?2:1;
         if(!d->draft||!d->layer)return 0;
         return d->pos>0&&d->draft->end==d->pos?2:1;
     }
     int propose(int x,int depth,float* logits,float* confidence){
         std::lock_guard<std::mutex> lock(d->guard);
         idle();
-        require(status(nullptr,nullptr)==2&&d->pos+depth<d->maxCtx,"DeepSeek MTP unavailable");
+        require(status(nullptr,nullptr)==2&&depth>=0&&depth<d->maxCtx-d->pos,"DeepSeek MTP unavailable");
         check(cudaSetDevice(0));
+        if(d->spark){
+            require(!logits,"DSpark returns greedy tokens and confidence only");
+            if(depth==0&&(d->sparkPos!=d->pos||d->sparkAnchor!=x)){
+                // The previous committed row already seeded pos-1. x is
+                // the unverified anchor at pos, not another committed row.
+                require(x>=0&&x<V&&d->sparkSeededPos==d->pos-1,"invalid DSpark anchor");
+                int n=std::min({tc::T,d->maxCtx-d->pos-1,d->t.stripe->width-1});
+                require(n>0,"no room to verify DSpark proposals");
+                d->sparkPos=-1;
+                d->written(d->pos+tc::T); // Even a short head writes five draft KV rows.
+                d->spark->propose(d->embeddings.ptr,d->head,d->pos,x,n,d->sparkOut,d->sparkConf);
+                d->sparkCount=n;d->sparkAnchor=x;d->sparkPos=d->pos;
+            }
+            require(d->sparkPos==d->pos&&depth<d->sparkCount,"invalid DSpark depth");
+            if(confidence)*confidence=d->sparkConf[depth];
+            return d->sparkOut[depth];
+        }
         return d->draft->next(d->pos,x,depth,logits,confidence);
     }
     int verify(const int* x,int n,float* logits,int* choices){
@@ -57,7 +75,7 @@ struct arch_deepseek41 final:ArchRunner {
         require(n>=1&&n<=pending,"invalid accepted DeepSeek prefix");
         check(cudaSetDevice(0));
         // The anchor was already admitted. Only actually consumed rows
-        // may refresh resident experts or publish EAGLE taps.
+        // may refresh resident experts or publish draft taps.
         for(int i=0;i<n;i++){
             if(i&&d->t.turbo)for(int l=0;l<L;l++){
                 auto& layer=d->t.stripe->layers[l];
@@ -67,6 +85,7 @@ struct arch_deepseek41 final:ArchRunner {
                     layer.host.touch(r.id[k],d->t.epoch);
                 }
             }
+            if(d->spark)d->seedSpark(d->d+i,d->pos+i);
             if(d->draft)d->draft->publish(d->d+i,d->pos+i,d->history[d->pos+i]);
         }
         d->pos+=n;stats.tokens+=n;pending=0;

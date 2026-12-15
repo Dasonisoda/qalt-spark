@@ -3,7 +3,7 @@
 #include "low_precision.cuh"
 namespace tc {
 constexpr int CHUNK=2048;
-constexpr int V=129280, W=128, CTX=65536, HD=512, RING_CAP=256, TOP=512, BLOCK_KEYS=8, KEEP_BLOCKS=2048;
+constexpr int V=129280, W=128, CTX=1048576, HD=512, RING_CAP=256, TOP=512, BLOCK_KEYS=8, KEEP_BLOCKS=2048;
 struct Mix { float pre[4],post[4],comb[16]; };
 // Position-indexed rows survive a rejected suffix. Read the same 128 ring
 // slots, in the same reduction order as the scalar implementation.
@@ -364,7 +364,7 @@ __global__ void indexSelect(const float* scores,int count,int* rows,Byte* blocks
     if(stride){
         pos+=blockIdx.x;
         count=(pos+1)/ratio;
-        scores+=stride*blockIdx.x;
+        scores+=size_t(stride)*blockIdx.x;
         if(blocks){
             if(count<=KEEP_BLOCKS*BLOCK_KEYS)return;
             count=(count+BLOCK_KEYS-1)/BLOCK_KEYS;
