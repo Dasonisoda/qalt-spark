@@ -1,0 +1,345 @@
+#pragma once
+#include <cublas_v2.h>
+namespace tc {
+// Overlay the two phases of a row. The FFN input is written into dead
+// query storage. Neither the residual nor the ticket can alias this write.
+struct RowFields {
+    union {float q[32768];float egkv[5*D];};
+    float h[4*D],x[D],tmp[D],qr[1280];
+    union {float oa[8192];float egx[6144];};
+    union {float indexQ[32][128];Byte eg[24*144];};
+    float indexWeights[32],c[HD],g[HD],key[HD];
+    Mix a,b;
+};
+struct alignas(16) PrefillRow:RowFields { Byte pad[sizeof(Work)-sizeof(RowFields)]; };
+static_assert(sizeof(PrefillRow)==sizeof(Work)&&sizeof(RowFields)<=offsetof(Work,tickets));
+static_assert(offsetof(Work,x)+sizeof(Work::x)<=sizeof(RowFields::q));
+constexpr int stridePF=sizeof(Work)/4;
+template<bool save>
+__global__ void swapResidual(PrefillRow* rows,Residual* res,Work* w,bool capture){
+    int k=blockIdx.y,i=blockIdx.x*256+threadIdx.x;
+    auto h=(float4*)rows[k].h,r=(float4*)res[k].h;
+    if constexpr(save){
+        r[i]=h[i];
+        if(!i)res[k].mix=rows[k].b;
+        if(capture)w[k].in[i]=rows[k].x[i];
+    }else{
+        h[i]=r[i];if(!i)rows[k].b=res[k].mix;
+    }
+}
+template<int Q,class T>
+__global__ void unpackTC(const Byte* p,const Byte* up,T* out,int size){
+    int i=blockIdx.x*blockDim.x+threadIdx.x;
+    if(i>=size/8)return;
+    if(blockIdx.y){p=up;out+=size;}
+    [[maybe_unused]] constexpr int bytes=Q==19?50:Q==29?56:Q==16?66:Q==17?74:Q==18?98:Q==22?82:176;
+    float v[8];
+    if constexpr(Q==8){
+        auto b=p+i/4*34;
+        for(int j=0;j<8;j++)v[j]=f16(u16(b))*(signed char)b[2+i%4*8+j];
+    }else if constexpr(Q==0){
+        for(int j=0;j<8;j++)v[j]=((const float*)p)[i*8+j];
+    }else if constexpr(Q==30){
+        for(int j=0;j<8;j++)v[j]=__uint_as_float(unsigned(((const uint16_t*)p)[i*8+j])<<16);
+    }else unpack8<Q>(p+i/32*bytes,i%32,v);
+    alignas(16) T a[8];
+    #pragma unroll
+    for(int j=0;j<8;j++)a[j]=T(v[j]);
+    ((int4*)out)[i]=*(int4*)a;
+    if constexpr(std::is_same_v<T,__nv_bfloat16>){
+        for(int j=0;j<8;j++)a[j]=T(v[j]-float(a[j]));
+        ((int4*)(out+size*gridDim.y))[i]=*(int4*)a;
+    }
+}
+struct RowMap {uint16_t pos,slot;};
+template<class T>
+__global__ void gatherTC(const float* x,T* y,int n,const RowMap* map,int stride=stridePF){
+    int j=blockIdx.y;
+    int i=blockIdx.x*256+threadIdx.x;
+    if(i<n){
+        float v=x[(map?map[j].pos:j)*stride+i];
+        y[j*n+i]=T(v);
+        if constexpr(std::is_same_v<T,__nv_bfloat16>)y[(gridDim.y+j)*n+i]=T(v-float(y[j*n+i]));
+    }
+}
+template<class T>
+__global__ void activateTC(const float* x,T* y){
+    int i=blockIdx.x*256+threadIdx.x;
+    x+=blockIdx.y*2*H;
+    float a=fminf(x[i],10.f),u=fminf(10.f,fmaxf(-10.f,x[i+H]));
+    float v=a*u/(1.f+expf(-a));
+    y[blockIdx.y*H+i]=T(v);
+    if constexpr(std::is_same_v<T,__nv_bfloat16>)y[(blockIdx.y+gridDim.y)*H+i]=T(v-float(y[blockIdx.y*H+i]));
+}
+__global__ void scatterTC(Work* w,const float* x,const RowMap* map){
+    int j=blockIdx.y,i=blockIdx.x*256+threadIdx.x;
+    // Disjoint slots, deterministic weighted reduction in finishRows.
+    w[map?map[j].pos:j].parts[(map?map[j].slot:K)*D+i]=x[j*D+i];
+}
+__global__ void rankTC(Work* w,const float* bias,Route* routes,const Byte* mask){
+    auto scores=w[blockIdx.x].score;
+    for(int i=threadIdx.x;i<N;i+=blockDim.x){
+        float v=scores[i];
+        scores[i]=sqrtf(v>20.f?v:log1pf(expf(v)));
+    }
+    __syncthreads();
+    if(threadIdx.x<32)rankRoute(scores,bias,routes+blockIdx.x,mask);
+}
+// Only the first unpaired even row can come from an earlier chunk. Publish
+// the trailing even row separately after the old pair has been consumed.
+__global__ void compressTC(PrefillRow* t,Timeline* kv,int src,int pos,bool save){
+    int j=blockIdx.x*2+(1-(pos&1)),i=threadIdx.x;
+    if(save){
+        int at=pos+2*blockIdx.x;
+        auto& pair=kv->prior[src][(at/2)%(RING_CAP/2)];
+        pair[0][i]=t[2*blockIdx.x].c[i];pair[1][i]=t[2*blockIdx.x].g[i];return;
+    }
+    auto& pair=kv->prior[src][((pos+j)/2)%(RING_CAP/2)];
+    float old=j?t[j-1].c[i]:pair[0][i],g=j?t[j-1].g[i]:pair[1][i];
+    float a=1.f/(1+expf(t[j].g[i]-g));
+    t[j].c[i]=old*a+(1-a)*t[j].c[i];
+}
+__global__ void scoresTC(const PrefillRow* t,Timeline* kv,int src,int pos,int ratio,int l,float* scores,int stride){
+    int r=blockIdx.x*4+threadIdx.x/32,lane=threadIdx.x%32;
+    pos+=blockIdx.y;t+=blockIdx.y;scores+=blockIdx.y*stride;
+    int count=(pos+1)/ratio;
+    if(count<=TOP||r>=count)return;
+    if(l>20&&count>KEEP_BLOCKS*BLOCK_KEYS&&!kv->candidates[pos%CHUNK][r/BLOCK_KEYS]){
+        if(!lane)scores[r]=-CUDART_INF_F;
+        return;
+    }
+    float key[4],score=0;
+    for(int j=0;j<4;j++)key[j]=kv->banks.indexKeys[src][r].x[lane+j*32];
+    for(int h=0;h<32;h++){
+        float dot=0;
+        for(int j=0;j<4;j++)dot=fmaf(key[j],t->indexQ[h][lane+j*32],dot);
+        dot=sum32(dot);
+        if(!lane)score=fmaf(fmaxf(0.f,dot),t->indexWeights[h]/64.f,score);
+    }
+    if(!lane)scores[r]=score;
+}
+__global__ void blocksTC(const float* scores,float* out,int stride,int pos){
+    int j=blockIdx.y,b=blockIdx.x*256+threadIdx.x,first=b*BLOCK_KEYS,count=pos+j+1;
+    if(first>=count)return;
+    float peak=-CUDART_INF_F;
+    for(int i=first;i<min(first+BLOCK_KEYS,count);i++)peak=fmaxf(peak,scores[j*stride+i]);
+    out[j*(CTX/BLOCK_KEYS)+b]=first+BLOCK_KEYS>=count?CUDART_INF_F:peak;
+}
+constexpr int Span=W+TOP;
+__global__ void packKVTC(const Timeline* kv,int pos,int l,int src,__half* out,int width){
+    int j=blockIdx.y,r=blockIdx.x,i=threadIdx.x;
+    pos+=j;
+    int n=min(W,pos+1),nc=l<2?0:(pos+1)/(l<20?2:1);
+    // Decode each NVFP4 pair once and write both half values together.
+    // Padded rows must not read selector entries past the visible prefix.
+    float2 pair={0,0};
+    if(r<n){
+        pair.x=cached(kv,pos,l,src,n,r,2*i);
+        pair.y=cached(kv,pos,l,src,n,r,2*i+1);
+    }else if(r-n<min(nc,TOP)){
+        int at=nc>TOP?kv->selected[pos%CHUNK][r-n]:r-n;
+        auto& row=kv->banks.longkv[src][at];
+        pair=unpack4(row.x[i]);
+        float scale=unpack8(row.scale[i/8]);
+        pair.x*=scale;pair.y*=scale;
+    }
+    ((__half2*)out)[(j*width+r)*(HD/2)+i]=__floats2half2_rn(pair.x,pair.y);
+}
+__global__ void probsTC(const float* scores,__half* out,const float* sinks,int pos,int l,int width){
+    int j=blockIdx.y,h=blockIdx.x,i=threadIdx.x;
+    pos+=j;
+    int count=min(W,pos+1)+(l<2?0:min(TOP,(pos+1)/(l<20?2:1)));
+    int start=(j*64+h)*width;
+    float best=sinks[h];
+    for(int r=i;r<count;r+=256)best=fmaxf(best,scores[start+r]);
+    __shared__ float peaks[8];
+    for(int d=16;d;d/=2)best=fmaxf(best,__shfl_xor_sync(~0u,best,d));
+    if(!(i%32))peaks[i/32]=best;
+    __syncthreads();
+    best=peaks[i%8];
+    for(int d=4;d;d/=2)best=fmaxf(best,__shfl_xor_sync(~0u,best,d));
+    float sum=0,v[3]{};
+    for(int r=i;r<count;r+=256){v[r/256]=expf(scores[start+r]-best);sum+=v[r/256];}
+    float inv=1.f/(reduce(sum)+expf(sinks[h]-best));
+    for(int r=i;r<width;r+=256)out[start+r]=v[r/256]*inv;
+}
+struct TensorPrefill {
+    // 300 MiB Engram weights + 24 MiB packed input at the largest chunk.
+    static constexpr size_t spaceBytes=324*MiB;
+    Arena space{spaceBytes},mapping{CHUNK*K*sizeof(RowMap)},hostMap{CHUNK*K*sizeof(RowMap),true};
+    int mapped=0,threshold=8;
+    cublasHandle_t blas{};
+    cudaStream_t s;
+    PrefillTimes& times;
+    static void ok(cublasStatus_t x){require(x==CUBLAS_STATUS_SUCCESS,"prefill cuBLAS status "+std::to_string(int(x)));}
+    TensorPrefill(cudaStream_t stream,PrefillTimes& pf):s(stream),times(pf){
+        char val[12]{};
+        if(auto n=GetEnvironmentVariableA("TC_PREFILL_THRESHOLD",val,sizeof val)){
+            require(n<sizeof val,"invalid threshold");threshold=std::stoi(val);
+            require(threshold>=1&&threshold<=U*B,"invalid threshold");
+        }
+        ok(cublasCreate(&blas));ok(cublasSetStream(blas,s));
+        // Resolve the lazy cuBLAS kernels at model load, before first TTFT.
+        auto a=(__half*)space.ptr;
+        check(cudaMemsetAsync(a,0,2*512*512*sizeof(__half),s));
+        gemm(a,a+512*512,(float*)(a+2*512*512),512,512,512,512);
+        check(cudaStreamSynchronize(s));
+        times.next=0;
+    }
+    ~TensorPrefill(){cublasDestroy(blas);}
+    template<class T>
+    void dequant(const Byte* p,const Byte* up,T* dst,int q,int size){
+        dim3 grid((size+2047)/2048,up?2:1);
+        switch(q){
+#define UNPACK(Q) case Q: unpackTC<Q><<<grid,256,0,s>>>(p,up,dst,size);break
+            UNPACK(0);UNPACK(8);UNPACK(13);UNPACK(16);UNPACK(17);UNPACK(18);UNPACK(19);UNPACK(22);UNPACK(29);UNPACK(30);
+#undef UNPACK
+            default:throw std::runtime_error("unsupported tensor format");
+        }
+    }
+    template<class T>
+    void gemm(const T* a,const T* b,float* c,int m,int n,int k,int ldc,int groups=1){
+        float one=1,zero=0;
+        constexpr auto dtype=std::is_same_v<T,__half>?CUDA_R_16F:CUDA_R_16BF;
+        times.startGemm(s);
+        if(groups==1)ok(cublasGemmEx(blas,CUBLAS_OP_T,CUBLAS_OP_N,m,n,k,&one,a,dtype,k,b,dtype,k,&zero,
+            c,CUDA_R_32F,ldc,CUBLAS_COMPUTE_32F,CUBLAS_GEMM_DEFAULT));
+        else ok(cublasGemmStridedBatchedEx(blas,CUBLAS_OP_T,CUBLAS_OP_N,m,n,k,&one,a,dtype,k,m*k,
+            b,dtype,k*groups,k,&zero,c,CUDA_R_32F,ldc,m,groups,CUBLAS_COMPUTE_32F,CUBLAS_GEMM_DEFAULT));
+        // The smaller BF16 significand can change which gates saturate.
+        // Retain first-order rounding residuals for BF16 expert products.
+        if constexpr(std::is_same_v<T,__nv_bfloat16>){
+            for(int i=0;i<2;i++)ok(cublasGemmEx(blas,CUBLAS_OP_T,CUBLAS_OP_N,m,n,k,&one,
+                a+(i?m*k:0),dtype,k,b+(i?0:n*k),dtype,k,&one,c,CUDA_R_32F,ldc,CUBLAS_COMPUTE_32F,CUBLAS_GEMM_DEFAULT));
+        }
+        times.stopGemm(s);
+    }
+    void project(const Byte* p,const float* x,float* y,int k,int m,int n,int q=13,int groups=1,
+                 int stride=stridePF,int outStride=stridePF){
+        auto a=(__half*)space.ptr,b=a+k*m;
+        dequant(p,nullptr,a,q,m*k);
+        if(stride==stridePF)gatherTC<<<dim3((k*groups+255)/256,n),256,0,s>>>(x,b,k*groups,nullptr);
+        else gatherTC<<<dim3((k+255)/256,n),256,0,s>>>(x,b,k,nullptr,stride);
+        gemm(a,b,y,m/groups,n,k,outStride,groups);
+    }
+    void route(const Byte* p,Work* w,const float* bias,Route* routes,const Byte* mask,int n,int kind=30){
+        project(p,w->x,w->score,D,N,n,kind);
+        rankTC<<<n,128,0,s>>>(w,bias,routes,mask);
+    }
+    RowMap* append(const Item* items,int n){
+        require(mapped+n<=CHUNK*K,"expert map overflow");
+        auto host=(RowMap*)hostMap.ptr+mapped;
+        auto map=(RowMap*)mapping.ptr+mapped;
+        for(int j=0;j<n;j++)host[j]={items[j/B].pos[j%B],items[j/B].slot[j%B]};
+        mapped+=n;
+        return map;
+    }
+    void publish(){
+        if(mapped)check(cudaMemcpyAsync(mapping.ptr,hostMap.ptr,mapped*sizeof(RowMap),cudaMemcpyHostToDevice,s));
+    }
+    template<class T=__half>
+    void expert(const Byte* const* p,int gate,int down,const RowMap* map,int n,Work* w){
+        constexpr int limbs=std::is_same_v<T,__nv_bfloat16>?2:1;
+        auto a=(T*)space.ptr,b=a+limbs*2*H*D;
+        auto c=(float*)(b+limbs*D*CHUNK);
+        gatherTC<<<dim3(D/256,n),256,0,s>>>(w->x,b,D,map);
+        dequant(p[0],p[1],a,gate,H*D);
+        gemm(a,b,c,2*H,n,D,2*H);
+        activateTC<<<dim3(H/256,n),256,0,s>>>(c,b);
+        dequant(p[2],nullptr,a,down,H*D);
+        gemm(a,b,c,D,n,H,D);
+        scatterTC<<<dim3(D/256,n),256,0,s>>>(w,c,map);
+    }
+    template<class Block>
+    void attention(int l,const Block& b,int pos,int n,PrefillRow* t,Timeline* kv,const Banks& banks,
+                   const float* freq,Work* w,const float* fn,Residual* r,Byte* eg,bool capture,bool q3=false){
+        dim3 grid(D/256,n);
+        swapResidual<false><<<grid,256,0,s>>>(t,r,w,capture);
+        if(b.eg){
+            check(cudaMemcpy2DAsync(t->eg,sizeof(Work),eg,sizeof(t->eg),sizeof(t->eg),n,cudaMemcpyHostToDevice,s));
+            decodeEngram(t,n,q3,s);
+            project(b.eg,t->egx,t->egkv,6144,5*D,n);
+            augment<<<dim3(4,n),256,0,s>>>(t,b.en);
+            times.mark(s,PrefillTimes::Embed);
+        }
+        mixNorm<false><<<dim3(25,n),256,0,s>>>(t,b.af,b.as,b.ab,b.an,w);
+        project(b.qa,t->x,t->qr,D,1280,n,8);
+        norm<<<dim3(1,n),256,0,s>>>(t->qr,b.qn,1280,stridePF);
+        project(b.qb,t->qr,t->q,1280,32768,n);
+        project(b.kv,t->x,t->key,D,HD,n,8);
+        norm<<<dim3(1,n),256,0,s>>>(t->key,b.kn,HD,stridePF);
+        rotate<<<dim3(64,n),512,0,s>>>(t->q,freq,pos,0,false,nullptr,nullptr,stridePF);
+        times.mark(s,PrefillTimes::Dense);
+        int src=l<8?0:l<14?1:l<20?2:3,ratio=l<20?2:1;
+        if(b.ck){
+            project(b.ck,t->x,t->c,D,HD,n,30);
+            int first=pos/ratio,rows=(pos+n)/ratio-first;
+            if(b.cg){
+                project(b.cg,t->x,t->g,D,HD,n,30);
+                if(rows)compressTC<<<rows,HD,0,s>>>(t,kv,src,pos,false);
+                // Preserve all live even positions for short prefix rewinds.
+                int start=(std::max(pos,pos+n-RING_CAP)+1)&~1;
+                int keep=(pos+n-start+1)/2;
+                if(keep)compressTC<<<keep,HD,0,s>>>(t+start-pos,kv,src,start,true);
+            }
+            if(rows){
+                auto c=t[ratio-1-pos%ratio].c;
+                auto key=banks.indexKeys[src][first].x;
+                norm<<<dim3(1,rows),256,0,s>>>(c,b.cn,HD,stridePF*ratio);
+                project(b.ik,c,key,HD,128,rows,30,1,stridePF*ratio,128);
+                norm<<<dim3(1,rows),256,0,s>>>(key,b.ikNorm,128,128);
+                indexRound<<<dim3(1,rows),128,0,s>>>(key,freq,first*ratio,128,ratio);
+                rotate<<<dim3(1,rows),512,0,s>>>(c,freq,first*ratio,2,false,nullptr,banks.longkv[src]+first,stridePF*ratio,ratio);
+            }
+        }
+        if(b.iq&&(pos+n)/ratio>TOP){
+            project(b.iq,t->qr,t->indexQ[0],1280,4096,n,30);
+            project(b.iw,t->x,t->indexWeights,D,32,n,30);
+            indexRound<<<dim3(32,n),128,0,s>>>(t->indexQ[0],freq,pos,stridePF);
+            for(int i=0;i<n;i+=512){
+                int z=std::min(n-i,512),count=(pos+i+z)/ratio;
+                if(count<=TOP)continue;
+                auto scores=(float*)space.ptr,blocks=scores+512*CTX;
+                scoresTC<<<dim3((count+3)/4,z),128,0,s>>>(t+i,kv,src,pos+i,ratio,l,scores,count);
+                if(l==20&&count>KEEP_BLOCKS*BLOCK_KEYS){
+                    blocksTC<<<dim3((count+2047)/2048,z),256,0,s>>>(scores,blocks,count,pos+i);
+                    indexSelect<<<z,512,0,s>>>(blocks,0,nullptr,kv->candidates[0],CTX/BLOCK_KEYS,pos+i,1,kv);
+                }
+                indexSelect<<<z,512,0,s>>>(scores,0,nullptr,nullptr,count,pos+i,ratio,kv);
+            }
+        }
+        // Publish at most W new keys at once, preserving the preceding W
+        // in the physical 2W ring. Every query masks future and padded rows.
+        for(int i=0;i<n;i+=W){
+            int z=std::min(n-i,W),at=pos+i;
+            auto row=t+i;
+            rotate<<<dim3(1,z),512,0,s>>>(row->key,freq,at,1,false,kv->ring[l],nullptr,stridePF,1,at);
+            int width=(std::min(W,at+z)+(l<2?0:std::min(TOP,(at+z)/ratio))+15)/16*16;
+            auto a=(__half*)space.ptr,q=a+z*width*HD,p=q+z*64*HD;
+            auto scores=(float*)(p+z*64*width);
+            packKVTC<<<dim3(width,z),HD/2,0,s>>>(kv,at,l,src,a,width);
+            gatherTC<<<dim3(128,z),256,0,s>>>(row->q,q,64*HD,nullptr);
+            float scale=1.f/sqrtf(float(HD)),one=1,zero=0;
+            times.startGemm(s);
+            ok(cublasGemmStridedBatchedEx(blas,CUBLAS_OP_T,CUBLAS_OP_N,width,64,HD,&scale,
+                a,CUDA_R_16F,HD,width*HD,q,CUDA_R_16F,HD,64*HD,&zero,scores,CUDA_R_32F,width,width*64,
+                z,CUBLAS_COMPUTE_32F,CUBLAS_GEMM_DEFAULT));
+            times.stopGemm(s);
+            probsTC<<<dim3(64,z),256,0,s>>>(scores,p,b.sink,at,l,width);
+            times.startGemm(s);
+            ok(cublasGemmStridedBatchedEx(blas,CUBLAS_OP_N,CUBLAS_OP_N,HD,64,width,&one,
+                a,CUDA_R_16F,HD,width*HD,p,CUDA_R_16F,width,width*64,&zero,row->q,CUDA_R_32F,HD,stridePF,
+                z,CUBLAS_COMPUTE_32F,CUBLAS_GEMM_DEFAULT));
+            times.stopGemm(s);
+        }
+        rotate<<<dim3(64,n),512,0,s>>>(t->q,freq,pos,1,true,nullptr,nullptr,stridePF);
+        times.mark(s,PrefillTimes::Attn);
+        project(b.oa,t->q,t->oa,4096,8192,n,13,8);
+        project(b.ob,t->oa,t->tmp,8192,D,n);
+        expand<<<grid,256,0,s>>>(t->h,&t->a,t->tmp,stridePF);
+        mixNorm<true><<<dim3(25,n),256,0,s>>>(t,b.ff,b.fs,b.fb,fn,w);
+        swapResidual<true><<<grid,256,0,s>>>(t,r,w,capture);
+        check(cudaGetLastError());
+    }
+};
+}

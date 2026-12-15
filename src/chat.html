@@ -1,0 +1,1344 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; connect-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:">
+<title data-en="QALT · Multi-Arch 64K Console">QALT · Multi-Arch 64K 콘솔</title>
+<style>
+:root {
+  --base:#07050c; --panel:#0f0a19; --card:#150e24; --raised:#21142f;
+  --line:rgba(255,42,133,.24); --pink:#ff2a85; --hot:#ff5ca8; --edge:#b8145e;
+  --ink:#f6eef9; --muted:#bbadce; --cyan:#00e5ff; --violet:#a855f7;
+  --gold:#ffb703; --mint:#22f59e; --red:#ff8e9e;
+  --mono:"Cascadia Mono",Consolas,monospace;
+  font:14px "Segoe UI","Malgun Gothic",sans-serif; font-variant-numeric:tabular-nums;
+  background:var(--base); color:var(--ink); caret-color:var(--hot)
+}
+* { box-sizing:border-box; scrollbar-color:#743055 transparent; scrollbar-width:thin }
+[hidden] { display:none!important }
+::selection { background:#832050; color:white }
+body,h1,h2,h3,p { margin:0 }
+body { height:100vh; height:100dvh; display:flex; flex-direction:column }
+button,select,textarea { color:inherit; font:inherit }
+button,select { background:var(--card); border:1px solid #493054; border-radius:5px; padding:0 12px;
+  min-height:36px; cursor:pointer; font-size:13px; white-space:nowrap; transition:border-color .16s,background-color .16s }
+button { display:inline-flex; gap:7px; align-items:center; justify-content:center }
+button:enabled:hover,select:hover,button[aria-expanded=true] { border-color:var(--pink); background-color:#32122c }
+button:disabled { color:var(--muted); cursor:default }
+:focus-visible { outline:2px solid var(--hot); outline-offset:2px }
+svg { width:17px; height:17px; flex:none; fill:none; stroke:currentColor; stroke-width:1.7; stroke-linecap:round; stroke-linejoin:round }
+.row,header,.brand,.tools,h2,h3,.barlabel { display:flex; align-items:center; gap:9px }
+header,.row,.barlabel { justify-content:space-between }
+header { padding:14px 22px; background:radial-gradient(ellipse 480px 150px at 4% 0%,#ff2a8526,transparent),var(--panel);
+  border-bottom:1px solid #672145; flex-wrap:wrap; gap:12px }
+.brand { gap:13px; flex-wrap:wrap }
+.brand>svg { width:36px; height:36px; color:var(--pink); filter:drop-shadow(0 0 8px #ff2a8559) }
+h1 { font:900 24px/1 "Segoe UI",sans-serif; letter-spacing:.055em; transform:skew(-9deg); margin-left:-5px }
+#model { font-size:14px; font-weight:600; border-left:1px solid #623453; padding-left:16px; margin-left:4px }
+#state,#tier,.source { font:600 12px/1.2 var(--mono); padding:5px 8px; border-radius:4px; white-space:nowrap }
+#state { display:flex; align-items:center; gap:7px; color:var(--hot); background:#36132e; letter-spacing:.05em }
+#state::before,.key::before { content:""; display:inline-block; width:7px; height:7px; background:currentColor }
+#state::before { border-radius:50% }
+#state:is([data-state=idle],[data-state=online]) { color:var(--mint); background:#0c2b29 }
+#state:is([data-state=idle],[data-state=online],[data-state=generating])::before { box-shadow:0 0 8px currentColor }
+#state[data-state=loading],#state[data-state=prefilling] { color:var(--gold); background:#332115 }
+#state[data-state=error],#state[data-state=offline],#stop { color:var(--red); background:#3a1426 }
+#tier { color:#d0bfe4; background:var(--raised); font-weight:400 }
+.tools { gap:8px }
+#toggle { padding:0 9px }
+button[aria-expanded=true],#sysBtn.mint,#clear svg { color:var(--hot) }
+main { flex:1; min-height:0; display:flex }
+aside { width:clamp(398px,30.5vw,480px); flex:none; overflow:auto; background:var(--panel);
+  border-right:1px solid var(--line); padding:0 13px 13px }
+.sectionHead { height:48px; flex:none; padding:0 4px; color:var(--muted); font:12px var(--mono) }
+h2 { font:600 15px "Segoe UI","Malgun Gothic",sans-serif }
+h2,h3 { color:var(--ink) }
+h2 svg,h3 svg { color:var(--hot) }
+.card { position:relative; margin-bottom:8px; border:1px solid var(--line); border-radius:6px;
+  background:var(--card); padding:10px 15px }
+.card::before,.card::after { content:""; position:absolute; width:12px; height:6px; pointer-events:none }
+.card::before { top:-1px; left:-1px; border-top:1px solid var(--pink); border-left:1px solid var(--pink); border-top-left-radius:6px }
+.card::after { bottom:-1px; right:-1px; border-bottom:1px solid var(--edge); border-right:1px solid var(--edge); border-bottom-right-radius:6px }
+.card:last-child { margin:0 }
+h3 { font-size:14px; line-height:20px; font-weight:600; gap:8px }
+small,.barlabel,.label,.sub,.metrics { font-size:12px; color:var(--muted) }
+.num,.barlabel b,.card output,.metrics,#recent,#hit,#live,summary,#mode { font-family:var(--mono); font-variant-numeric:tabular-nums }
+.barlabel { margin-top:7px; gap:4px; line-height:16px }
+.barlabel b { font-size:13px; color:var(--ink); font-weight:500 }
+.track { display:flex; gap:2px; height:5px; margin-top:5px; overflow:hidden; background:#382340; border-radius:1px }
+.track i { background:var(--pink); width:0; transition:width .4s ease-out }
+.track .ram { background:var(--cyan) }
+.track .disk { background:var(--violet) }
+#kvBar,#vramBar { background:linear-gradient(90deg,var(--pink),var(--violet)) }
+#expertBar { height:7px; margin:7px 0 }
+.key::before { margin-right:6px; border-radius:1px; background:var(--key,var(--pink)) }
+.key { white-space:nowrap }
+#experts { flex-wrap:wrap; margin-top:0 }
+#experts b { display:block; margin:2px 0 0 13px; font-size:14px }
+#spec .row { flex-wrap:wrap; gap:4px }
+.specReadings { display:grid; grid-template-columns:auto 1fr; align-items:center; gap:16px; margin:7px 0 9px }
+#stepRate { min-width:5.5rem; text-align:center }
+#stepRate output { display:block; font:600 28px/1.1 var(--mono); color:var(--hot) }
+#spec .barlabel:first-child { margin-top:0 }
+#spec .track { margin-top:3px }
+#acceptanceBar { background:linear-gradient(90deg,var(--pink),var(--hot) 45%,var(--cyan)) }
+#expertHitBar { background:var(--cyan) }
+#spec #acceptance { color:var(--hot) }
+#spec #expertHit { color:var(--cyan) }
+.breakdown { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:4px 10px;
+  background:var(--raised); border-radius:5px; padding:4px 8px; color:var(--muted); font-size:12px }
+.breakdown>span { white-space:nowrap }
+.breakdown b { font:600 12px var(--mono); color:var(--ink); margin-left:4px }
+.metrics .specBadge { padding:0 6px; border-radius:4px; background:#38132b; color:var(--hot); white-space:nowrap }
+.metrics .specBadge.rate { background:#0f2838; color:var(--cyan) }
+@media(max-width:380px) {
+  .specReadings { gap:8px }
+  #stepRate { min-width:0 }
+  #stepRate output { font-size:23px }
+  .breakdown>span:first-child { flex-basis:100% }
+}
+.device { display:grid; grid-template-columns:repeat(4,auto); justify-content:space-between; margin:9px 0 6px; gap:4px }
+.device output,.kpis output { display:block; margin-top:2px; font-size:20px; line-height:1.15; letter-spacing:-.02em }
+output small { font:12px var(--mono); margin-left:3px }
+.mint { color:var(--mint) }
+.gold { color:var(--gold) }
+#util,#readTotal { color:var(--hot) }
+.chart { width:100%; height:44px; display:block; color:#543050; stroke-linecap:butt;
+  background:repeating-linear-gradient(90deg,#ac669414 0 1px,transparent 1px 10%) }
+.chart path { vector-effect:non-scaling-stroke }
+.chart path[stroke] { filter:drop-shadow(0 0 2px #ff2a8544) }
+#nvme .row { flex-wrap:wrap; gap:5px }
+#readTotal { font-size:15px; margin-right:auto; margin-left:5px }
+#peak { color:#d6c5ea; font-size:12px }
+#nvme .chart { height:35px; margin-top:7px }
+.drives { display:grid; grid-template-columns:auto 1fr 1fr auto minmax(24px,auto); gap:5px 8px; align-items:center;
+  text-align:right; font:12px/15px var(--mono); margin-top:7px; white-space:nowrap }
+.drives .key { text-align:left; color:var(--key) }
+.drives .track { margin-top:1px; height:2px }
+.drives i { background:var(--key) }
+.split { border-top:1px solid #36213f; margin-top:8px; padding-top:7px }
+#reset,#saveKV { min-height:28px; padding:0 8px; font-size:12px; color:#ffc0dc }
+#reset svg { width:14px }
+#resetStatus:not(:empty) { margin-top:7px }
+.kpis { display:grid; grid-template-columns:1fr 1fr .82fr; margin-top:8px }
+.kpis output { font-size:22px; font-weight:600 }
+#prefill { color:var(--cyan) }
+.kpis .label { display:block }
+.kpis>div+div { border-left:1px solid var(--line); padding-left:14px }
+#live { font-size:12px; color:var(--hot); margin:8px 0; overflow-wrap:anywhere }
+#recent { --row:24px; max-height:calc(2 * var(--row)); overflow:auto; font-size:12px; margin-top:5px; color:#deceed }
+#live:not([hidden]) { margin:5px 0 }
+#live:not([hidden]) ~ #recent { max-height:var(--row) }
+.entry { display:grid; grid-template-columns:auto auto 1fr auto; align-items:center; min-height:var(--row); gap:8px }
+.entry time { color:var(--muted) }
+.source { justify-self:start; padding:2px 5px; color:var(--cyan); background:#0f2838 }
+.source.anthropic { color:#ffcc9a; background:#361c23 }
+.source.web { color:var(--hot); background:#38132b }
+.entry span:nth-last-child(-n+2) { text-align:right; white-space:nowrap }
+
+/* Console */
+#workspace { flex:1; min-width:0; display:flex; flex-direction:column;
+  background:radial-gradient(ellipse 55% 46% at 50% 40%,#9e10541a,transparent),
+    radial-gradient(#c274b318 .8px,transparent 1px) center/18px 18px,var(--base) }
+#workspace>.sectionHead { padding:0 25px; background:#0f0a1999; border-bottom:1px solid #382037 }
+#chat { flex:1; min-height:0; overflow:auto; overscroll-behavior:contain; padding:18px clamp(16px,4vw,64px);
+  display:flex; flex-direction:column; gap:22px }
+#welcome { width:min(100%,600px); margin:auto; text-align:center; padding:12px 0 30px }
+.hero { display:block; width:min(100%,530px); height:auto; margin:0 auto; color:var(--pink); stroke-width:1 }
+#welcome h2 { display:block; font-size:29px; margin:16px 0 10px; letter-spacing:-.03em; text-wrap:balance }
+#welcome p { color:#bcadd2; font-size:15px; line-height:1.65; text-wrap:balance; word-break:keep-all }
+#tests { margin-top:30px; display:grid; grid-template-columns:repeat(3,1fr); gap:12px }
+#tests button { padding:17px; display:grid; grid-template-columns:1fr auto; justify-items:start; gap:18px 4px;
+  border-color:#653051; border-radius:6px; font-size:14px; font-weight:600; white-space:normal; text-align:left;
+  background:linear-gradient(110deg,transparent 32%,#ff2a851c 45%,transparent 58%) 100% 0/310% 100% no-repeat,var(--card) }
+#tests button:is(:hover,:focus-visible) { background-color:#281027; border-color:var(--pink);
+  background-position:0 0; transition:background-position .5s ease-out,border-color .15s,background-color .15s }
+#tests button span { grid-column:1/-1 }
+#tests svg:first-child { color:var(--hot); width:23px; height:23px }
+#tests svg:last-child { grid-area:1/2; color:var(--muted) }
+#tests button:is(:hover,:focus-visible) svg:last-child { color:var(--hot) }
+footer { width:min(100%,940px); margin:0 auto; padding:12px clamp(16px,3vw,40px) 21px; max-height:52%; overflow:auto }
+.composer { background:var(--card); border:1px solid #9a396b; border-radius:8px; padding:13px;
+  display:flex; align-items:flex-end; gap:10px }
+.composer>svg { color:var(--hot); margin:0 0 11px 7px; width:20px; height:20px }
+.composer:focus-within,#system:focus-within { border-color:var(--pink); box-shadow:0 0 0 2px #ff2a8533,0 0 15px #ff2a851a }
+textarea { display:block; width:100%; min-width:0; resize:none; background:none; border:0; padding:9px 2px; line-height:1.6; font-size:15px }
+#input { max-height:min(24vh,200px); outline:0 }
+::placeholder { color:var(--muted) }
+#send,#stop { min-height:42px; min-width:88px; font-weight:700 }
+#send { background:var(--pink); color:#100510; border:0; box-shadow:0 0 13px #ff2a8540 }
+#send:enabled:hover { background:var(--hot) }
+#send:disabled { background:#ff62a8; box-shadow:none }
+#system { margin-bottom:10px; padding:12px; background:var(--panel); border:1px solid #633055; border-radius:6px }
+#sysText { margin-top:5px; font-size:14px }
+.hints { margin:10px 3px 0; color:var(--muted); font-size:12px; flex-wrap:wrap }
+kbd { color:#d7c3e3; font:12px var(--mono) }
+#notice { color:var(--gold); font-size:13px; margin:0 0 10px; overflow-wrap:anywhere }
+.msg { width:min(100%,820px); margin:0 auto; line-height:1.72; overflow-wrap:anywhere; font-size:15px }
+.user { background:linear-gradient(120deg,#66153f,#3b1237); border:1px solid var(--edge); border-radius:10px 10px 2px 10px;
+  max-width:85%; padding:10px 16px; margin-right:max(0px,(100% - 820px)/2); width:fit-content; white-space:pre-wrap }
+.assistant { background:var(--card); border:1px solid var(--line); border-left:2px solid var(--pink); border-radius:4px 8px 8px 4px; padding:15px 19px }
+.assistant>strong { font-size:14px; color:var(--hot) }
+.metrics { display:flex; flex-wrap:wrap; gap:4px 14px; margin-top:13px }
+details { background:var(--panel); border:1px solid #41264f; border-radius:5px; padding:8px 13px; color:#d2c2df; margin-top:8px; font-size:14px }
+summary { cursor:pointer; color:#d2a1ff; font-size:13px }
+.thought { white-space:pre-wrap; max-height:30vh; overflow:auto; margin-top:6px }
+.markdown>:is(p,h2,h3,h4,ul,ol,div) { margin:12px 0 0 }
+.markdown p { white-space:pre-wrap }
+.markdown h2,.markdown h3 { display:block; font-size:1.25em; line-height:1.45 }
+.markdown h3 { font-size:1.12em }
+code { font:.94em/1.65 var(--mono); background:#301934; color:#ffb2d4; padding:2px 4px; border-radius:4px }
+.block,.tablewrap { overflow:auto; max-width:100% }
+.block { border-radius:6px; background:var(--base); border:1px solid var(--line) }
+.block .row { background:var(--raised); color:var(--cyan); padding:6px 12px; font:13px var(--mono) }
+.block button { min-height:30px; font-size:12px; color:var(--hot) }
+pre { margin:0; padding:14px; overflow:auto }
+pre code { background:none; padding:0; color:var(--ink) }
+table { border-collapse:collapse; font-size:14px }
+th,td { padding:6px 12px; border:1px solid #543654; text-align:left; min-width:65px }
+th { background:var(--raised) }
+
+#policy { display:flex; gap:12px; align-items:center }
+#policy label { display:flex; gap:6px; align-items:center; font:12px var(--mono); color:var(--muted) }
+#policy select { color:var(--ink); padding:0 6px; font:13px var(--mono) }
+#policy select:disabled { opacity:1; cursor:default }
+#slotRow { margin-top:7px; font:12px var(--mono); color:var(--muted); gap:6px }
+#slots { display:flex; gap:4px; align-items:center; color:var(--ink) }
+#slots i { width:13px; height:7px; border:1px solid #80648a; border-radius:2px }
+#slots .ramSlot { background:var(--cyan); border-color:var(--cyan) }
+#slots .gpuSlot { background:var(--hot); border-color:var(--hot) }
+#actionStatus { position:fixed; z-index:5; left:50%; transform:translateX(-50%); top:74px;
+  padding:9px 14px; color:var(--ink); background:var(--raised); border:1px solid var(--hot);
+  border-radius:5px; width:max-content; max-width:92vw; box-shadow:0 6px 20px #0009 }
+#actionStatus:empty { display:none }
+@media(min-width:801px) and (max-height:1100px) {
+  aside .sectionHead { height:36px }
+  aside .card { padding-block:7px; margin-bottom:5px }
+}
+@media(min-width:801px) and (max-height:960px) {
+  aside { padding-bottom:5px }
+  aside .sectionHead { height:32px }
+  aside .card { padding-block:6px; margin-bottom:4px }
+  .device,.kpis,.drives,#slotRow,.barlabel { margin-top:4px }
+  .device { margin-bottom:3px }
+  .chart { height:26px }
+  #nvme .chart { height:20px; margin-top:3px }
+  .drives { row-gap:2px }
+  .split { padding-top:4px; margin-top:4px }
+  .track { margin-top:3px }
+  #expertBar { margin:4px 0 }
+  #experts b { display:inline; margin:0 0 0 4px; font-size:12px }
+  .specReadings { margin:4px 0 }
+  #recent { margin-top:2px; --row:22px }
+  aside.multiDrive .card { padding-block:5px }
+}
+@media(min-width:801px) and (max-height:840px) {
+  aside .card { padding-block:5px }
+  .chart { height:21px }
+  #nvme .chart { height:16px }
+  aside .sectionHead { height:28px }
+}
+@media(max-width:1380px) {
+  header { padding:10px 14px; gap:9px }
+  .tools { width:100% }
+  #toggle { margin-left:auto }
+}
+@media(max-width:1050px) {
+  #tests { grid-template-columns:1fr; gap:9px }
+  #tests button { display:flex; gap:13px; padding:0 16px; min-height:54px; justify-content:flex-start }
+  #tests svg:last-child { margin-left:auto }
+  #welcome { max-width:420px }
+}
+@media(max-width:800px) {
+  aside { width:100%; border:0; padding:0 10px 10px }
+  aside:not([hidden])+#workspace { display:none }
+  .brand { width:100%; gap:7px 10px; display:grid; grid-template-columns:auto 1fr auto }
+  .brand>svg { width:30px; height:30px }
+  h1 { font-size:21px; margin-left:0 }
+  #model { order:4; padding:0; border:0; margin:0; font-size:13px; overflow-wrap:anywhere; grid-column:1/3 }
+  #tier { order:5; justify-self:end }
+  #state { margin-left:auto }
+  #state,#tier { font-size:11px; padding:4px 6px }
+  #policy { width:100%; gap:8px }
+  #policy label,#policy select { flex:1; min-width:0 }
+  #policy select { min-height:40px; font-size:12px }
+  #actionStatus { top:166px }
+  .tools { gap:6px }
+  .tools>* { min-height:40px; font-size:12px; padding:0 6px }
+  #sysBtn { min-width:38px }
+  #sysBtn span { display:none }
+  #workspace>.sectionHead { height:43px; padding:0 16px }
+  #chat { padding:10px 16px }
+  #welcome { padding:10px 0 }
+  #welcome h2 { font-size:23px; margin:14px 0 8px }
+  #welcome p { font-size:14px }
+  #tests { margin-top:23px }
+  #tests svg:first-child { width:20px; height:20px }
+  .card { padding:12px }
+  .device output { font-size:18px }
+  .kpis output { font-size:20px }
+  #reset,#saveKV,.block button,summary { min-height:36px }
+  summary { line-height:36px }
+  .composer { padding:9px; gap:6px }
+  .composer>svg { margin-left:1px }
+  #send,#stop { min-width:72px }
+  footer { padding:9px 12px max(13px,env(safe-area-inset-bottom)) }
+  .msg,textarea,#sysText { font-size:16px }
+  .hints { font-size:11px; gap:5px }
+  .assistant { padding:12px }
+  .drives { column-gap:5px }
+  #recent { --row:30px }
+}
+@media(max-width:380px) {
+  header { padding-inline:9px }
+  #slots i { width:9px }
+  #slotRow,#policy label { font-size:11px }
+  #policy select { padding:0 2px }
+  #saveKV { padding-inline:5px }
+  .tools { gap:4px }
+  .tools>* { padding-inline:3px }
+  #clear svg { display:none }
+  .device { grid-template-columns:1fr 1fr; gap:8px }
+  .entry { grid-template-columns:auto 1fr auto; gap:4px; font-size:11px }
+  .entry .source { font-size:11px; padding-inline:3px }
+  .entry time,.hints span:last-child { display:none }
+  .kpis>div+div { padding-left:6px }
+  #tier { font-size:10px }
+  .drives,.drives small { font-size:11px; column-gap:3px }
+  #experts b { margin-left:0 }
+  #experts { font-size:11px }
+}
+@media(max-height:700px) {
+  .hero { max-height:90px }
+  #welcome h2 { margin-top:5px }
+  #tests { margin-top:14px }
+}
+/* Keep the controls in one row on the console, reflow by function on phones. */
+header { position:relative; overflow:hidden; padding-inline:16px; gap:8px }
+header::after,.scanning :is(#vramBar,#kvBar,#cBar,#dBar,#acceptanceBar,#expertHitBar)::after {
+  content:""; position:absolute; inset:auto 0 0; height:1px; pointer-events:none;
+  background:linear-gradient(90deg,transparent 38%,var(--hot),transparent 62%);
+  animation:scan 8s linear infinite
+}
+.track i { position:relative; overflow:hidden }
+.scanning :is(#vramBar,#kvBar,#cBar,#dBar,#acceptanceBar,#expertHitBar)::after {
+  height:100%; background:linear-gradient(110deg,transparent 34%,#ffffffb5,transparent 66%); animation-duration:1.9s
+}
+.brand,.tools,#policy { gap:8px }
+#model { padding-left:10px }
+#language,.signal,.wave { display:flex; align-items:center }
+#language { font:600 13px var(--mono); color:var(--muted) }
+#language button { font:inherit; color:inherit; background:none; padding:0 7px; border:0 }
+#language [aria-pressed=true] { color:var(--hot); text-decoration:underline; text-underline-offset:5px }
+#unload { color:#ffc4de; min-height:32px; padding:0 10px }
+#unload:disabled { color:var(--muted) }
+#load { background:var(--pink); color:#100510; border:0; margin:26px auto 0; padding:0 32px;
+  font:700 15px "Segoe UI","Malgun Gothic",sans-serif; min-height:48px; letter-spacing:.035em;
+  box-shadow:0 0 22px #ff2a8550; gap:10px }
+#load:enabled:hover { background:var(--hot) }
+#load:disabled { background:#ff84bd; cursor:wait }
+#load svg { width:20px; height:20px }
+#chat:has(#welcome:not([hidden])) .msg { display:none }
+#workspace>.sectionHead { gap:14px }
+#automation { display:flex; align-items:center; gap:18px; margin-left:10px; font:13px "Segoe UI","Malgun Gothic",sans-serif }
+#automation label { display:flex; align-items:center; gap:7px; min-height:32px; cursor:pointer }
+#automation select { min-height:30px; padding-inline:6px; color:var(--ink); max-width:88px }
+#autoWake { appearance:none; margin:0; width:30px; height:17px; border-radius:12px; cursor:pointer;
+  background:var(--raised); border:1px solid #80648a; padding:2px }
+#autoWake::before { content:""; display:block; background:var(--muted); width:11px; height:11px;
+  border-radius:50%; transition:transform .16s }
+#autoWake:checked { background:var(--pink); border-color:var(--hot) }
+#autoWake:checked::before { background:#180921; transform:translateX(13px) }
+#automation label:hover { color:var(--ink) }
+#automation label:has(:disabled) { opacity:.76; cursor:default }
+#sleepClock { color:var(--hot); background:#331129; padding:5px 9px; border-radius:14px; white-space:nowrap }
+#endpoint { margin-left:auto }
+@media(min-width:801px) and (max-width:1230px) {
+  #workspace>.sectionHead:has(#unload:not([hidden])) #endpoint { display:none }
+  #unload { margin-left:auto }
+}
+@media(max-width:1130px) {
+  #workspace>.sectionHead { flex-wrap:wrap; height:auto; padding:8px 12px; gap:6px }
+  #automation { order:1; width:100%; margin:0; justify-content:space-between }
+  #automation select { min-height:36px }
+}
+@media(max-width:400px) {
+  #workspace>.sectionHead:has(#sleepClock:not([hidden])) h2 { display:none }
+}
+.signal { gap:7px }
+.wave { gap:2px; height:22px; color:var(--hot); --beat:3.6s; --lo:.12; --hi:.2; opacity:.62 }
+.wave i { height:100%; width:3px; background:currentColor; border-radius:2px;
+  transform:scaleY(var(--hi)); animation:wave var(--beat) ease-in-out infinite }
+.wave i:nth-child(2) { animation-delay:-.26s }
+.wave i:nth-child(3) { animation-delay:-.52s }
+.wave i:nth-child(4) { animation-delay:-.78s }
+.wave i:nth-child(5) { animation-delay:-1.04s }
+body[data-state=idle] .wave { color:var(--mint); --beat:1.95s; --hi:.44; opacity:.88 }
+body[data-state=loading] .wave { color:var(--gold); --beat:1.55s; --hi:.96; opacity:1 }
+body[data-state=prefilling] .wave { color:var(--cyan); --beat:.67s; --hi:.86; opacity:1 }
+body[data-state=generating] .wave { color:var(--mint); --beat:.93s; --hi:1; opacity:1 }
+body:is([data-state=prefilling],[data-state=generating]) .wave i:nth-child(odd) { color:var(--hot) }
+body[data-state=generating] .wave i:nth-child(even) { --beat:.61s; --hi:.78 }
+body[data-state=prefilling] #state { color:var(--cyan); background:#0a2834 }
+.hero { --cycle:4.8s; overflow:visible }
+.busy .hero { --cycle:1.4s }
+.ring { transform-box:fill-box; transform-origin:center; animation:orbit 34s linear infinite }
+.ring.inner { animation-duration:23s; animation-direction:reverse; stroke:var(--cyan) }
+.flow { stroke:var(--hot); stroke-width:2; stroke-dasharray:15 204; animation:pulse var(--cycle) linear infinite }
+.flow.return { stroke:var(--cyan); animation-delay:-.65s }
+.glow { animation:breathe var(--cycle) ease-in-out infinite }
+@keyframes orbit { to { transform:rotate(360deg) } }
+@keyframes pulse { to { stroke-dashoffset:-219 } }
+@keyframes breathe { 0%,100% { opacity:.28 } 50% { opacity:.92 } }
+@keyframes wave { 0%,100% { transform:scaleY(var(--lo)) } 48% { transform:scaleY(var(--hi)) } }
+@keyframes scan { from { transform:translateX(-65%) } to { transform:translateX(65%) } }
+@media(min-width:801px) and (max-width:1580px) {
+  #sysBtn span { display:none }
+  .tools>* { padding-inline:7px }
+  #policy label,#policy select { font-size:12px }
+  #model { font-size:13px }
+  #tier { padding-inline:5px }
+  .brand { gap:6px }
+  #policy { gap:6px }
+  .tools { gap:6px }
+}
+@media(min-width:801px) and (max-width:1439px) {
+  .tools { width:100% }
+  #toggle { margin-left:auto }
+}
+@media(min-width:1440px) and (max-width:1580px) {
+  #tier { font-size:11px }
+  #language button,.tools>*,#policy select { padding-inline:4px }
+  #model { padding-left:6px; margin-left:0 }
+  header { padding-inline:12px }
+  #policy label { gap:4px }
+}
+@media(min-width:801px) and (max-height:840px) {
+  header { padding-block:6px; row-gap:5px }
+}
+@media(max-width:800px) {
+  header { padding:7px 11px 10px }
+  .brand { grid-template-columns:auto 1fr auto auto; gap:5px 8px }
+  .signal { grid-column:3; margin-left:auto }
+  #model { grid-column:1/3; font-size:12px; padding:0 }
+  #tier { grid-column:3/5; font-size:11px }
+  #language button { min-width:35px; min-height:39px }
+  #workspace>.sectionHead { padding:8px 12px }
+  #endpoint { font-size:11px }
+  #unload { margin-left:auto; min-height:37px }
+  #workspace:has(#unload:not([hidden])) #endpoint { display:none }
+  .tools { gap:5px }
+  .tools select { flex:1; min-width:0; padding-inline:2px }
+  #effort { flex:1.55 }
+  #clear svg { display:none }
+  #toggle { margin-left:0 }
+  #actionStatus { top:190px }
+}
+@media(max-width:380px) {
+  .wave { gap:1px }
+  .wave i { width:2px }
+  #tier { font-size:10px }
+  .tools { gap:3px }
+  #model { font-size:11px }
+  #slotRow { flex-wrap:wrap }
+}
+@media(prefers-reduced-motion:reduce) {
+  *,*::before,*::after { transition:none!important; animation:none!important }
+  header::after,.track i::after,.flow { display:none }
+  .wave i:nth-child(even) { transform:scaleY(var(--lo)) }
+}
+#model { display:flex; align-items:center; gap:8px; min-width:0 }
+#modelChoice { max-width:100%; min-width:0; color:var(--ink); font:600 12px var(--mono); padding:0 5px }
+#arch { color:var(--pink); font:12px var(--mono) }
+#standbyChoice { display:block; margin:20px auto 0; max-width:100%; min-height:40px; font:14px var(--mono) }
+#load { margin-top:12px }
+@media(max-width:800px) {
+  #model { grid-column:1/-1; width:100% }
+  #modelChoice { flex:1; min-height:36px }
+  #tier { display:none }
+  #arch { font-size:11px }
+}
+</style>
+</head>
+<body>
+<svg style="display:none" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+  <symbol id="qmark" viewBox="0 0 64 64">
+    <path stroke="none" d="M6 18 21 4h36l5 6-6 32-6 6-9-10 4-20H25l-6 6-4 19h15l12 13H7l-6-7zM27 30h16l-2 8 19 22H43L25 39z"/>
+  </symbol>
+  <symbol id="layers" viewBox="0 0 24 24"><path d="m2 7 10-5 10 5-10 5zM2 12l10 5 10-5M2 17l10 5 10-5"/></symbol>
+  <symbol id="pulse" viewBox="0 0 24 24"><path d="M2 12h5l3-9 4 18 3-9h5"/></symbol>
+  <symbol id="chip" viewBox="0 0 24 24"><rect x="5" y="5" width="14" height="14" rx="2"/><path d="M9 2v3m6-3v3M9 19v3m6-3v3M2 9h3m-3 6h3m14-6h3m-3 6h3M9 9h6v6H9z"/></symbol>
+  <symbol id="terminal" viewBox="0 0 24 24"><rect x="2" y="4" width="20" height="16" rx="3"/><path d="m6 9 3 3-3 3m6 0h5"/></symbol>
+  <symbol id="bubble" viewBox="0 0 24 24"><path d="M3 20V7a3 3 0 0 1 3-3h12a3 3 0 0 1 3 3v8a3 3 0 0 1-3 3H7zM8 9h8m-8 4h5"/></symbol>
+  <symbol id="arrow" viewBox="0 0 24 24"><path d="M5 19 18 6M7 6h11v11"/></symbol>
+  <symbol id="doc" viewBox="0 0 24 24"><path d="M5 3h10l4 4v14H5zM9 11h6m-6 4h6"/></symbol>
+</svg>
+<header>
+  <div class="brand">
+    <svg aria-hidden="true"><use href="#qmark" fill="currentColor"/></svg><h1>QALT</h1>
+    <div id="model"><select id="modelChoice" aria-label="모델 선택" data-en-aria-label="Select model" disabled></select>
+      <span id="arch"></span></div>
+    <div class="signal"><span id="state" role="status" data-state="loading">연결 중</span>
+      <span class="wave" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></span></div>
+    <div id="language"><button id="ko" lang="ko">KO</button><span aria-hidden="true">|</span><button id="en" lang="en">EN</button></div>
+    <span id="tier">연결 중</span>
+  </div>
+  <div id="policy">
+    <label><span data-en="Preset">프리셋</span><select id="preset" disabled><option value="fast" data-en="Fast">고속</option><option value="balanced" data-en="Balanced">균형</option><option value="exact" data-en="Exact">정밀</option></select></label>
+    <label><span data-en="Prefill">프리필</span><select id="prefillMode" disabled>
+      <option value="vram-only" data-en="VRAM only">VRAM 전용</option><option value="cap16" data-en="RAM cap 16">RAM 한도 16</option>
+      <option value="zero-ssd" data-en="Zero SSD">SSD 제외</option><option value="full" data-en="Full">전체</option>
+    </select></label>
+  </div>
+  <div class="tools">
+    <select id="effort" aria-label="추론 깊이" data-en-aria-label="Reasoning depth"><option value="none" data-en="Reasoning off">추론: 끄기</option><option value="low" selected data-en="Reasoning low">추론: 낮음</option><option value="high" data-en="Reasoning high">추론: 높음</option></select>
+    <select id="temp" aria-label="샘플링 온도" data-en-aria-label="Temperature"><option value="0" data-en="Temp 0.0">온도 0.0</option><option value=".3" data-en="Temp 0.3">온도 0.3</option><option value=".6" data-en="Temp 0.6">온도 0.6</option><option value="1" data-en="Temp 1.0">온도 1.0</option></select>
+    <button id="sysBtn" aria-label="시스템 프롬프트" data-en-aria-label="System prompt" title="시스템 프롬프트" data-en-title="System prompt" aria-controls="system" aria-expanded="false"><svg><use href="#doc"/></svg><span><span data-en="System prompt">시스템 프롬프트</span></span></button>
+    <button id="clear" disabled title="웹 대화만 새로 시작" data-en-title="Start a new web chat only"><svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg><span data-en="New chat">새 대화</span></button>
+    <button id="toggle" title="대시보드 패널" data-en-title="Dashboard panel" aria-label="대시보드 패널" data-en-aria-label="Dashboard panel" aria-controls="panel" aria-expanded="true"><svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M10 4v16"/></svg></button>
+  </div>
+</header>
+<div id="actionStatus" role="status"></div>
+<main>
+  <aside id="panel" aria-label="시스템 상태" data-en-aria-label="System status">
+    <div class="row sectionHead"><h2><svg><use href="#pulse"/></svg><span data-en="System status">시스템 상태</span></h2><span id="uptime">—</span></div>
+    <section class="card">
+      <h3><svg><use href="#chip"/></svg><span id="gpuName">GPU</span></h3>
+      <div class="device">
+        <div><small class="key"><span data-en="Utilization">사용률</span></small><output id="util">—</output></div>
+        <div><small class="key" style="--key:var(--gold)"><span data-en="Temperature">온도</span></small><output id="heat" class="gold">—</output></div>
+        <div><small><span data-en="Power / limit">전력 / 한도</span></small><output id="power">—</output></div>
+        <div><small><span data-en="Clock">클럭</span></small><output id="clock">—</output></div>
+      </div>
+      <svg class="chart" viewBox="0 0 360 56" preserveAspectRatio="none" role="img" aria-label="최근 60초 GPU 사용률과 온도" data-en-aria-label="GPU utilization and temperature over 60 seconds">
+        <path d="M0 2h360M0 28h360M0 54h360" stroke-width="1" stroke-dasharray="3 4"/>
+        <path id="utilFill" stroke="none" fill="#ff2a8524"/><path id="tempLine" stroke="var(--gold)"/><path id="utilLine" stroke="var(--pink)"/>
+      </svg>
+      <div class="barlabel"><span>VRAM</span><b id="vram">—</b></div>
+      <div class="track"><i id="vramBar"></i></div>
+    </section>
+    <section class="card" id="nvme">
+      <div class="row"><h3><svg viewBox="0 0 24 24"><path d="M3 4h18v6H3zM3 14h18v6H3zM6 7h2m-2 10h2"/></svg><span class="storageTitle">NVMe</span></h3><output id="readTotal" title="합산 읽기 속도" data-en-title="Combined read speed">—</output>
+        <small class="num" id="peak" title="세션 최대 합산 읽기 속도" data-en-title="Peak combined read speed this session">Peak —</small></div>
+      <div class="drives">
+        <small style="text-align:left"><span data-en="Stripe">분배율</span></small><small><span data-en="Read">읽기</span></small><small><span data-en="Write">쓰기</span></small><small><span data-en="Active">활성</span></small><small title="대기열 길이" data-en-title="Queue depth"><span data-en="QD">대기열</span></small>
+        <div id="driveRows" style="display:contents"></div>
+      </div>
+      <svg class="chart" viewBox="0 0 360 56" preserveAspectRatio="none" role="img" aria-label="최근 60초 드라이브별 읽기 속도" data-en-aria-label="Read speeds per drive over 60 seconds">
+        <path d="M0 2h360M0 28h360M0 54h360" stroke-width="1" stroke-dasharray="3 4"/>
+        <g id="driveLines"></g>
+      </svg>
+    </section>
+    <section class="card">
+      <div class="row"><h3><svg viewBox="0 0 24 24"><path d="M2 6h20v11H2zM6 10v3m4-3v3m4-3v3m4-3v3M5 17v3m5-3v3m4-3v3m5-3v3"/></svg><span data-en="System memory">시스템 메모리</span></h3><span class="sub num" id="cpu">CPU —</span></div>
+      <div class="barlabel"><span>RAM</span><b id="ram">—</b></div>
+      <div class="track"><i class="ram" id="ramBar"></i></div>
+      <div class="row split"><h3><span data-en="Expert cache">전문가 캐시</span></h3><span class="sub num" id="total">—</span></div>
+      <div class="track" id="expertBar"><i></i><i class="ram"></i><i class="disk"></i></div>
+      <div id="experts" class="barlabel">
+        <span class="key">VRAM<b>—</b></span><span class="key" style="--key:var(--cyan)"><span data-en="Pinned RAM">고정 RAM</span><b>—</b></span><span class="key" style="--key:var(--violet)"><span class="storageTitle">NVMe</span><b>—</b></span>
+      </div>
+    </section>
+    <section class="card" id="spec" aria-labelledby="specTitle">
+      <div class="row">
+        <h3><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m3 5 7 7-7 7m8-14 7 7-7 7M21 5v14"/></svg><span id="specTitle" data-en="Speculative decoding">추측 디코딩</span></h3>
+        <small id="specLast" data-en="Last completed request" hidden>최근 완료 요청</small>
+      </div>
+      <div class="specReadings">
+        <div id="stepRate" title="검증 단계당 평균 생성 토큰 수" data-en-title="Average tokens emitted per verification step">
+          <output id="specRate">—</output><small data-en="tok/step">토큰/단계</small>
+        </div>
+        <div>
+          <div class="barlabel" id="draftRate" title="MTP와 프롬프트 검색으로 제안한 토큰 중 채택된 비율" data-en-title="Share of MTP and prompt lookup drafts accepted">
+            <span data-en="Draft acceptance">초안 채택률</span><b id="acceptance">—</b>
+          </div>
+          <div class="track"><i id="acceptanceBar"></i></div>
+          <div class="barlabel" title="라우팅된 전문가 중 VRAM 캐시에 적중한 비율" data-en-title="Share of expert routes served from the VRAM cache">
+            <span data-en="VRAM expert hit rate">VRAM 전문가 적중률</span><b id="expertHit">—</b>
+          </div>
+          <div class="track"><i id="expertHitBar"></i></div>
+        </div>
+      </div>
+      <div class="breakdown">
+        <span title="채택된 토큰 수 / 전체 제안 토큰 수" data-en-title="Accepted tokens / total drafted tokens"><span data-en="Accepted / drafted">채택 / 제안</span><b id="draftCount">—</b></span>
+        <span title="다중 토큰 예측 호출 횟수" data-en-title="Multi-token prediction calls">MTP<b id="mtpCalls">—</b></span>
+        <span title="프롬프트 검색으로 제안한 토큰 수" data-en-title="Tokens drafted by prompt lookup"><span data-en="Lookup">검색</span><b id="lookupCount">—</b></span>
+      </div>
+    </section>
+    <section class="card">
+      <div class="row"><h3><svg><use href="#layers"/></svg><span data-en="Context & prefix KV">컨텍스트 · Prefix KV</span></h3><button id="reset" title="공유 KV 캐시만 초기화" data-en-title="Reset the shared KV cache only" disabled><svg viewBox="0 0 24 24"><path d="M3 5v6h6M3 11a9 9 0 1 1 2 7"/></svg><span data-en="Reset KV">KV 초기화</span></button></div>
+      <div class="barlabel"><b id="kv">—</b><span id="hit">이전 적중률 —</span></div>
+      <div class="track"><i id="kvBar"></i></div>
+      <div class="row" id="slotRow">
+        <span id="slots">Slots 0/3</span><span id="diskCount">저장 0/8</span>
+        <button id="saveKV" title="현재 GPU 대화를 로컬 디스크에 저장" data-en-title="Save the current GPU conversation to local disk" disabled><span data-en="Save snapshot">스냅샷 저장</span></button>
+      </div>
+      <div id="resetStatus" role="status" class="sub"></div>
+    </section>
+    <section class="card">
+      <div class="row"><h3><svg viewBox="0 0 24 24"><path d="M3 18a10 10 0 1 1 18 0H3zm9-4 5-5M6 12h1m5-5v1m5 4h1"/></svg><span data-en="Throughput">처리 성능</span></h3><small id="mode">요청 대기</small></div>
+      <div class="kpis">
+        <div><span class="label"><span data-en="Prefill · tok/s">프리필 · 토큰/초</span></span><output id="prefill">—</output></div>
+        <div><span class="label"><span data-en="Decode · tok/s">디코드 · 토큰/초</span></span><output class="mint" id="decode">—</output></div>
+        <div><span class="label"><span data-en="TTFT · s">첫 토큰 · 초</span></span><output id="ttft">—</output></div>
+      </div>
+      <div id="live" hidden></div>
+      <div class="row split"><h3><span data-en="Recent requests">최근 요청</span></h3><small><span data-en="Input → output · decode">입력 → 출력 · 디코드</span></small></div>
+      <div id="recent"></div>
+    </section>
+  </aside>
+  <section id="workspace" aria-label="채팅 콘솔" data-en-aria-label="Chat console">
+    <div class="row sectionHead"><h2><svg><use href="#terminal"/></svg><span data-en="Chat console">채팅 콘솔</span></h2>
+      <div id="automation">
+        <label><input type="checkbox" role="switch" id="autoWake" disabled><span data-en="Auto-wake">자동 웨이크</span></label>
+        <label><span data-en="Auto-sleep">자동 절전</span><select id="autoSleep" disabled>
+          <option value="0" data-en="Off">끄기</option><option value="5" data-en="5m">5분</option>
+          <option value="15" data-en="15m">15분</option><option value="20" data-en="20m">20분</option>
+          <option value="30" data-en="30m">30분</option><option value="60" data-en="60m">60분</option>
+        </select></label>
+      </div>
+      <span id="endpoint"></span><span id="sleepClock" hidden></span>
+      <button id="unload" hidden><svg viewBox="0 0 24 24"><path d="M4 15h16L12 5zM4 19h16"/></svg><span data-en="Unload model">모델 언로드</span></button></div>
+    <div id="chat">
+      <div id="welcome">
+        <svg class="hero" viewBox="0 0 530 174" aria-hidden="true">
+          <defs>
+            <g id="traces" stroke-linejoin="miter">
+              <path opacity=".34" d="M1 86h60l21-21h41l11-11h42M29 113h61l17-17h52l16 16h16M57 42h54l13 13h9"/>
+              <path opacity=".65" d="M36 81h19l24-24h24M78 108h17l18-18h64M123 121h31l11 11h37M144 76h32l15-15"/>
+              <path d="M137 70h28l9-9M118 114h29M71 126h18"/>
+              <path fill="currentColor" stroke="none" d="M26 79h6v4h-6zM100 54h6v6h-6zM115 111h6v6h-6zM77 105h5v5h-5zM141 73h6v6h-6zM53 40h5v5h-5zM151 119h5v5h-5z"/>
+              <path stroke-width="3" d="M170 46l6-10m1 10 6-10m1 10 6-10M94 126h4m4 0h4"/>
+            </g>
+            <linearGradient id="alloy" x2=".25" y2="1">
+              <stop stop-color="#ff72b6"/><stop offset=".55" stop-color="#ff2a85"/><stop offset="1" stop-color="#c61977"/>
+            </linearGradient>
+            <radialGradient id="aura"><stop stop-color="#ff2a85" stop-opacity=".66"/><stop offset="1" stop-color="#ff2a85" stop-opacity="0"/></radialGradient>
+            <path id="wire" d="M1 86h60l21-21h41l11-11h42M29 113h61l17-17h52l16 16h16M78 108h17l18-18h64"/>
+          </defs>
+          <use class="flow" href="#wire"/><use class="flow return" href="#wire" transform="translate(530 0) scale(-1 1)"/>
+          <use href="#traces"/><use href="#traces" transform="translate(530 0) scale(-1 1)"/>
+          <g transform="translate(265 87)" stroke-linecap="butt">
+            <circle r="81" opacity=".62" stroke-width="5" stroke-dasharray="1 4.09"/>
+            <circle r="74" stroke-opacity=".45" fill="#1b091c"/>
+            <circle r="74" stroke-width="3" stroke-dasharray="37 79.24" class="ring"/>
+            <circle r="66" stroke-dasharray="89 14.67" class="ring inner" opacity=".65"/>
+            <circle r="75" class="glow" fill="url(#aura)" stroke="none"/>
+            <circle r="59" stroke-dasharray="2 6" opacity=".45"/>
+            <path d="M-88 0h20m136 0h20M0-86v12M0 74v12"/>
+            <path fill="currentColor" stroke="none" d="M-4-70h8L0-64zM-4 70h8L0 64z"/>
+          </g>
+          <use href="#qmark" x="222" y="44" width="86" height="86" fill="url(#alloy)"/>
+        </svg>
+        <h2 id="intro"><span data-en="Connecting to the engine">엔진에 연결하고 있습니다</span></h2>
+        <p id="description"><span data-en="Checking model status.">모델 상태를 확인하고 있습니다.</span></p>
+        <select id="standbyChoice" aria-label="로드할 모델" data-en-aria-label="Model to load" hidden></select>
+        <button id="load" hidden><svg viewBox="0 0 24 24"><path d="M12 2v12m-5-5 5 5 5-5M4 14v6h16v-6"/></svg><span data-en="LOAD MODEL">모델 로드</span></button>
+        <div id="tests">
+          <button><svg><use href="#bubble"/></svg><span data-en="Ask in English">한국어 질문</span><svg><use href="#arrow"/></svg></button>
+          <button><svg viewBox="0 0 24 24"><path d="m7 7-5 5 5 5m10-10 5 5-5 5M14 4l-4 16"/></svg><span data-en="Python coding">Python 코딩</span><svg><use href="#arrow"/></svg></button>
+          <button><svg><use href="#doc"/></svg><span data-en="Long prefill test">장문 프리필 테스트</span><svg><use href="#arrow"/></svg></button>
+        </div>
+      </div>
+    </div>
+    <footer>
+      <div id="notice" role="status" hidden></div>
+      <div id="system" hidden><label for="sysText" class="sub"><span data-en="System prompt · Applies even when collapsed">시스템 프롬프트 · 접어도 적용됩니다</span></label><textarea id="sysText" rows="2" placeholder="모델의 역할과 답변 방식을 설정하세요" data-en-placeholder="Set the role and response style"></textarea></div>
+      <div class="composer">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m3 6 6 6-6 6m9 0h8"/></svg>
+        <textarea id="input" rows="1" placeholder="메시지를 입력하세요" data-en-placeholder="Type a message" aria-label="메시지" data-en-aria-label="Message"></textarea>
+        <button id="send" disabled><span data-en="Send">전송</span><svg viewBox="0 0 24 24"><path d="M12 20V4M5 11l7-7 7 7"/></svg></button>
+        <button id="stop" hidden><span data-en="Stop">중지</span></button>
+      </div>
+      <div class="row hints"><span id="context">—</span><span><kbd>Enter</kbd><span data-en=" Send · "> 전송 · </span><kbd>Shift + Enter</kbd><span data-en=" New line"> 줄바꿈</span></span></div>
+    </footer>
+  </section>
+</main>
+<script>
+'use strict';
+const $ = id => document.getElementById(id);
+const put = (id, text) => { if ($(id).textContent !== text) $(id).textContent = text };
+const make = (tag, text, cls) => {
+  const el = document.createElement(tag);
+  if (text != null) el.textContent = text;
+  if (cls) el.className = cls;
+  return el;
+};
+const number = new Intl.NumberFormat('en-US', {maximumFractionDigits:0});
+const n = value => value == null ? '—' : number.format(value);
+const fixed = (value, places=1) => value == null ? '—' : value.toFixed(places);
+const duration = seconds => [Math.floor(seconds/3600), Math.floor(seconds/60)%60, Math.floor(seconds)%60]
+  .map(v => String(v).padStart(2,'0')).join(':');
+const width = (element,pct) => element.style.width = Math.max(0,Math.min(100,pct || 0))+'%';
+const narrow = matchMedia('(max-width:800px)');
+const input = $('input'), chat = $('chat');
+let controller = null, ready = false, resetting = false, messages = [], model, lastFeed;
+let lang = 'ko', latest, phase = 'connecting', draftPolicy = false;
+try { if (localStorage.getItem('qalt.lang')==='en') lang='en' } catch {}
+const tr = (ko,en) => lang==='ko' ? ko : en;
+function bilingual(el,ko,en) {
+  el.dataset.ko=ko;
+  el.dataset.en=en;
+  el.textContent=tr(ko,en);
+}
+function translate(next) {
+  lang=next;
+  document.documentElement.lang=next;
+  try { localStorage.setItem('qalt.lang',lang) } catch {}
+  for (const id of ['ko','en']) $(id).setAttribute('aria-pressed',lang===id);
+  for (const el of document.querySelectorAll('[data-en]')) bilingual(el,el.dataset.ko ?? el.textContent,el.dataset.en);
+  for (const attr of ['placeholder','title','aria-label']) {
+    const key='data-ko-'+attr;
+    for (const el of document.querySelectorAll('[data-en-'+attr+']')) {
+      if (!el.hasAttribute(key)) el.setAttribute(key,el.getAttribute(attr));
+      el.setAttribute(attr,el.getAttribute('data-'+lang+'-'+attr));
+    }
+  }
+  panel(!$('panel').hidden);
+  lastFeed=null;
+  if (phase==='offline') disconnected();
+  else if (latest) render(latest);
+  else state(phase);
+  resize();
+}
+$('ko').onclick=()=>translate('ko');
+$('en').onclick=()=>translate('en');
+const phaseText = name => tr(({standby:'대기',idle:'준비 완료',loading:'로드 중',unloading:'해제 중',
+  prefilling:'프리필 중',generating:'생성 중',thinking:'추론 중',offline:'연결 끊김',error:'오류',
+  connecting:'연결 중'})[name] || name,name.toUpperCase());
+const tok = () => tr(' 토큰',' tok');
+const seconds = () => tr('초',' s');
+function policyText() {
+  return $('preset').selectedOptions[0]?.textContent+' · '+($('prefillMode').selectedOptions[0]?.textContent || 'RAM');
+}
+function expand(btn, open) {
+  $(btn).setAttribute('aria-expanded',open);
+  $($(btn).getAttribute('aria-controls')).hidden = !open;
+}
+function panel(open) {
+  expand('toggle',open);
+  $('toggle').title = narrow.matches && open ? tr('채팅으로 돌아가기','Return to chat') : tr('대시보드 패널','Dashboard panel');
+  $('toggle').setAttribute('aria-label',$('toggle').title);
+}
+panel(!narrow.matches);
+narrow.onchange = () => panel(!narrow.matches);
+$('toggle').onclick = () => panel($('panel').hidden);
+$('sysBtn').onclick = () => {
+  if (narrow.matches) panel(false);
+  expand('sysBtn',$('system').hidden);
+  if (!$('system').hidden) $('sysText').focus();
+};
+$('sysText').oninput = () => $('sysBtn').classList.toggle('mint', !!$('sysText').value.trim());
+put('endpoint',location.host);
+let applying = false, canSave = false, confirmation;
+function confirmAction(ko,en,ms=3500) {
+  clearTimeout(confirmation);
+  bilingual($('actionStatus'),ko,en);
+  confirmation = setTimeout(() => bilingual($('actionStatus'),'',''),ms);
+}
+let lastWakeError;
+function vramWarning(message) {
+  const free=message.match(/(\d+) MiB free/);
+  confirmAction(free ? 'GPU 여유 VRAM이 '+free[1]+' MiB입니다. 로드하려면 '+n(latest.engine.vram_guard_mib)+' MiB 이상 필요합니다. 다른 GPU 모델을 먼저 해제하세요.'
+    : 'GPU 여유 VRAM을 확인할 수 없습니다. NVML 또는 nvidia-smi를 확인하세요.',message,9000);
+}
+async function control(path,body) {
+  applying = true;
+  controls();
+  try {
+    const r = await fetch('/api/'+path,{method:'POST',headers:{'Content-Type':'application/json'},
+      body:JSON.stringify(body),signal:AbortSignal.timeout(60000)});
+    const data = await r.json();
+    if (r.status===503 && data.error?.code==='insufficient_vram') {
+      return vramWarning(data.error.message);
+    }
+    if (!r.ok) throw Error(String(r.status));
+    if (path==='model/load') {
+      draftPolicy=false;
+      confirmAction('모델 로드를 시작했습니다.','Model load started.');
+    } else if (path==='model/unload') {
+      confirmAction('모델을 해제했습니다. 디스크 스냅샷은 유지됩니다.','Model unloaded. Disk snapshots retained.');
+    } else if (data.tokens) confirmAction(n(data.tokens)+'토큰을 저장했습니다.',n(data.tokens)+' tokens saved to disk.');
+    else confirmAction('설정을 적용했습니다.','Settings applied.');
+  } catch (err) {
+    if (err.message==='409') confirmAction('처리가 끝난 뒤 다시 시도하세요.','Engine busy. Try again when idle.');
+    else confirmAction('변경하지 못했습니다. 엔진 상태와 설정을 확인하세요.','Change failed. Check engine status and settings.');
+  } finally {
+    applying = false;
+    await refresh();
+    controls();
+  }
+}
+const policy = () => ({preset:$('preset').value,prefill_mode:$('prefillMode').value});
+const canLoad = () => phase==='standby' || (phase==='error' && !latest?.engine.loaded);
+$('preset').onchange = $('prefillMode').onchange = () => {
+  if ($('preset').value==='exact') $('prefillMode').value='full';
+  if (!canLoad()) return control('config',policy());
+  draftPolicy=true;
+  put('tier',policyText());
+  controls();
+};
+const modelName = id => ({
+  'deepseek-v4.1-flash-iq2-xs':'DeepSeek V4.1 Flash · IQ2_XS',
+  'qwen3.8-flash-next-iq3-xxs':'Qwen3.8 Flash Next · IQ3_XXS'
+})[id] || id;
+let selection;
+function selectModel(id) {
+  selection = id;
+  if (latest?.engine.model_arches?.[id]) put('arch', latest.engine.model_arches[id]);
+  for(const key of ['modelChoice','standbyChoice']) $(key).value=id;
+}
+$('standbyChoice').onchange = e => selectModel(e.target.value);
+$('modelChoice').onchange = async e => {
+  const id=e.target.value;
+  if (canLoad()) return selectModel(id);
+  selectModel(model);
+  if (id===model || !confirm(tr('현재 모델을 해제하고 '+modelName(id)+' 모델을 로드할까요?',
+    'Unload the current model and load '+modelName(id)+'?'))) return;
+  await control('model/unload',{});
+  if (canLoad()) {
+    selectModel(id);
+    await control('model/load',{model:id});
+  }
+};
+$('load').onclick = () => control('model/load',{model:selection,...(draftPolicy ? policy() : {})});
+$('unload').onclick = () => control('model/unload',{});
+$('autoWake').onchange = e => control('config',{auto_load:e.target.checked});
+$('autoSleep').onchange = e => control('config',{idle_unload_min:Number(e.target.value)});
+$('saveKV').onclick = () => control('kv-snapshot/save',{});
+function controls() {
+  const pending=!!controller || resetting || applying;
+  const busy = !ready || pending;
+  $('autoWake').disabled = $('autoSleep').disabled = applying || !latest;
+  $('reset').disabled = $('clear').disabled = busy;
+  $('preset').disabled = pending || (!ready && !canLoad());
+  $('prefillMode').disabled = $('preset').disabled || $('preset').value==='exact';
+  $('modelChoice').disabled = $('preset').disabled;
+  $('standbyChoice').hidden = $('load').hidden = !canLoad();
+  $('standbyChoice').disabled = pending;
+  if (latest?.engine.arch==='qwen_moe' && !canLoad()) $('prefillMode').disabled=true;
+  $('load').disabled = pending;
+  $('unload').hidden = !latest?.engine.loaded;
+  $('unload').disabled = pending || (!ready && phase!=='error');
+  $('saveKV').disabled = busy || !canSave;
+  $('send').hidden = !!controller;
+  $('send').disabled = busy || !input.value.trim();
+  $('stop').hidden = !controller;
+}
+function notice(ko,en=ko) {
+  bilingual($('notice'),ko,en);
+  $('notice').hidden = !ko;
+}
+function gauge(id, used, total) {
+  const valid = used != null && total;
+  put(id,valid ? fixed(used/1024)+' / '+Math.ceil(total/1024)+' GB' : '—');
+  $(id).title=valid ? n(used)+' / '+n(total)+' MiB' : '';
+  width($(id+'Bar'),valid ? used/total*100 : 0);
+}
+function specReadings(s={}) {
+  const valid = value => Number.isFinite(value) && value>=0;
+  const count = value => valid(value) ? n(value) : null;
+  const steps = s.spec_steps!==0 && valid(s.spec_tok_per_step) && s.spec_tok_per_step>0;
+  const acceptance = s.draft_n!==0 && valid(s.acceptance_pct) && s.acceptance_pct<=100 ? s.acceptance_pct : null;
+  const hit = valid(s.vram_hit_rate) && s.vram_hit_rate<=1 ? 100*s.vram_hit_rate : null;
+  const accepted=count(s.draft_accepted), drafted=count(s.draft_n);
+  return {
+    rate:steps ? fixed(s.spec_tok_per_step,2) : null, acceptance, hit,
+    drafts:accepted!=null && drafted!=null ? accepted+' / '+drafted : null,
+    mtp:count(s.mtp_calls), lookup:count(s.lookup_n)
+  };
+}
+function renderSpec(turn) {
+  const {rate,acceptance,hit,drafts,mtp,lookup}=specReadings(turn);
+  $('specLast').hidden = [rate,acceptance,hit,drafts,mtp,lookup].every(v=>v==null);
+  put('specRate',rate ?? '—');
+  for (const [id,value] of [['acceptance',acceptance],['expertHit',hit]]) {
+    put(id,value==null ? '—' : fixed(value)+'%');
+    width($(id+'Bar'),value);
+  }
+  put('draftCount',drafts ?? '—');
+  put('mtpCalls',mtp ?? '—');
+  put('lookupCount',lookup ?? '—');
+}
+function graph(samples, field, id, scale=100) {
+  const points = samples.map((s,i) => s[field] == null ? null :
+    [((60-samples.length+i)*360/59).toFixed(1), (54-Math.min(1,s[field]/scale)*52).toFixed(1)]);
+  let path = '';
+  points.forEach((p,i) => { if (p) path += (points[i-1] ? 'L' : 'M') + p.join(' ') });
+  $(id).setAttribute('d',path);
+  if (id === 'utilLine') $('utilFill').setAttribute('d',path && points.every(Boolean) ?
+    path+'V54H'+points[0][0]+'Z' : '');
+}
+const sourceLabel = source => source==='web' ? tr('웹','WEB') :
+  source==='anthropic' ? 'API/Anthropic' : 'API/OpenAI';
+function feed(turns) {
+  if (lastFeed === turns.at(-1)?.ts && $('recent').childElementCount) return;
+  lastFeed = turns.at(-1)?.ts;
+  const log = $('recent');
+  log.replaceChildren();
+  if (!turns.length) log.append(make('small',tr('완료된 웹 및 API 요청이 여기에 표시됩니다.','Completed web and API requests appear here.')));
+  for (const t of [...turns].reverse()) {
+    const line = make('div',null,'entry');
+    const ts = new Date(t.ts*1000).toTimeString().slice(0,8);
+    const reason=tr(({length:'토큰 한도',stop:'종료',tool_calls:'도구 호출'})[t.finish_reason] ?? '—',t.finish_reason ?? '—');
+    line.title = tr('첫 토큰 ','TTFT ')+fixed(t.ttft_s,2)+seconds()+' · '+n(t.cached_tokens)+tr(' 캐시',' cached')+
+      ' · '+reason+' · '+n(t.tool_calls)+tr(' 도구',' tools');
+    line.append(make('time',ts),make('span',sourceLabel(t.source),'source '+t.source),
+      make('span',n(t.prompt_tokens)+' → '+n(t.completion_tokens)),make('span',fixed(t.decode_tok_s)+tr(' 토큰/초',' t/s')));
+    log.append(line);
+  }
+}
+function state(name) {
+  phase=name;
+  ready = name === 'idle';
+  put('state',phaseText(name));
+  $('state').dataset.state = document.body.dataset.state = name;
+  const busy=['loading','prefilling','generating'].includes(name);
+  document.body.classList.toggle('busy',busy);
+  document.body.classList.toggle('scanning',busy || latest?.nvme.total_read_mb_s>50);
+  const status = {
+    standby:[tr('모델 대기 중','Model on standby'),latest?.engine.auto_load
+      ? tr('API 요청이 오면 모델이 자동으로 로드됩니다.','The model loads automatically on the next API chat request.')
+      : tr('모델을 로드하면 대화를 시작할 수 있습니다.','Load the model to start chatting.')],
+    loading:[tr('모델을 불러오고 있습니다','Loading model'),tr('GPU와 RAM에 전문가를 적재하는 동안 질문을 미리 작성할 수 있습니다.','Draft a message while experts load into VRAM and RAM.')],
+    unloading:[tr('모델을 해제하고 있습니다','Unloading model'),tr('디스크 스냅샷은 유지됩니다.','Disk snapshots will be retained.')],
+    error:[tr('모델을 사용할 수 없습니다','Model unavailable'),tr('서버 로그를 확인하고 모델을 다시 로드하세요.','Check the server log and reload the model.')],
+    offline:[tr('서버 연결이 끊겼습니다','Server disconnected'),tr('서버가 다시 실행되면 자동으로 연결합니다.','Reconnecting automatically when the server returns.')],
+    connecting:[tr('엔진에 연결하고 있습니다','Connecting to the engine'),tr('모델 상태를 확인하고 있습니다.','Checking model status.')]
+  }[name];
+  $('welcome').hidden = !status && !!chat.querySelector('.msg');
+  $('tests').hidden = !!status;
+  put('intro',status?.[0] ?? tr('어떤 작업을 시작할까요?','What would you like to try?'));
+  put('description',status?.[1] ?? tr('질문을 입력하거나 테스트 프롬프트를 선택하세요.','Type a question or choose a sample prompt.'));
+  put('context',name==='standby' ? tr('모델 VRAM · 0 MiB','Model VRAM · 0 MiB') :
+    status ? status[0] : ready ? tr('로컬 모델 준비 완료','Local model ready') : tr('요청 처리 중','Processing request'));
+  controls();
+}
+function speed(value) {
+  if (value == null) return '—';
+  return value >= 1000 ? fixed(value/1000,2)+' GB/s' : fixed(value,value>=100 ? 0 : 1)+' MB/s';
+}
+function renderDisks(nvme, series) {
+  put('readTotal',speed(nvme?.total_read_mb_s));
+  put('peak',tr('최대 ','Peak ')+speed(nvme?.peak_read_mb_s));
+  const drives = nvme?.drives ?? [];
+  const title = drives.length === 2 ? tr('듀얼 NVMe','Dual NVMe') :
+    drives.length > 2 ? tr('멀티 NVMe','Multi-NVMe') : tr('NVMe 저장소','NVMe Storage');
+  document.querySelectorAll('.storageTitle').forEach(el => el.textContent = title);
+  const rows = $('driveRows'), lines = $('driveLines');
+  const layout = drives.map(d => d.letter+d.stripe_pct).join('/');
+  if (rows.dataset.layout !== layout) {
+    rows.dataset.layout = layout;
+    $('panel').classList.toggle('multiDrive',drives.length > 2);
+    rows.replaceChildren();
+    lines.replaceChildren();
+    drives.forEach(({letter,stripe_pct},i) => {
+      const id = letter[0].toLowerCase();
+      const color = ['var(--hot)','var(--cyan)','#c899ff','#ffcc77'][i];
+      const cell = (tag,key) => Object.assign(make(tag),{id:id+key});
+      const label = make('span',letter+' ('+stripe_pct+'%)','key');
+      label.style.setProperty('--key',color);
+      const active = make('div'), track = make('div',null,'track');
+      track.style.setProperty('--key',color);
+      track.append(cell('i','Bar'));
+      active.append(cell('span','Active'),track);
+      rows.append(label,cell('span','Read'),cell('span','Write'),active,cell('span','Queue'));
+      const line = document.createElementNS(lines.namespaceURI,'path');
+      line.id = id+'Line';
+      line.setAttribute('stroke',color);
+      lines.append(line);
+    });
+  }
+  const scale = Math.max(1,...series.flatMap(s =>
+    drives.map(d => s[d.letter[0].toLowerCase()+'_read_mb_s'] ?? 0)));
+  for (const drive of drives) {
+    const id = drive.letter[0].toLowerCase();
+    put(id+'Read',speed(drive?.read_mb_s));
+    put(id+'Write',speed(drive?.write_mb_s));
+    put(id+'Active',drive?.active_pct == null ? '—' : fixed(drive.active_pct,0)+'%');
+    width($(id+'Bar'),drive?.active_pct);
+    put(id+'Queue',fixed(drive?.queue_depth,0));
+    graph(series,id+'_read_mb_s',id+'Line',scale);
+  }
+}
+let previousModelTurn;
+function render({engine:e,active:a,gpu:g,host:h,nvme,series,recent_turns:turns,kv_slots:slots=[],snapshot_count:count=0}) {
+  renderDisks(nvme,series);
+  // The server retains turn history across unloads and model changes.
+  const last = turns.at(-1);
+  if (!e.loaded) previousModelTurn=last?.ts;
+  else if (model && model!==e.model) previousModelTurn=lastFeed;
+  const stale = last?.ts!=null && last.ts===previousModelTurn;
+  renderSpec(e.loaded && !stale && !['standby','unloading','error'].includes(e.state) ? last : undefined);
+  const options=e.available_models || [e.model];
+  if ($('modelChoice').dataset.list!==JSON.stringify(options)) {
+    for (const key of ['modelChoice','standbyChoice'])
+      $(key).replaceChildren(...options.map(id=>new Option(modelName(id),id)));
+    $('modelChoice').dataset.list=JSON.stringify(options);
+  }
+  if (model!==e.model || e.loaded || e.state==='loading') selectModel(e.model);
+  model = e.model;
+  if (e.wake_error && e.wake_error.ts!==lastWakeError) {
+    lastWakeError=e.wake_error.ts;
+    if (Date.now()/1000-lastWakeError<10) vramWarning(e.wake_error.message);
+  }
+  if (!applying) {
+    $('autoWake').checked=!!e.auto_load;
+    const menu=$('autoSleep'), value=String(e.idle_unload_min ?? 0);
+    if (menu.options[6]?.value!==value) menu.options[6]?.remove();
+    if (![...menu.options].some(opt=>opt.value===value)) menu.add(new Option('',value));
+    if (menu.options[6]) menu.options[6].textContent=value+tr('분','m');
+    if (menu.value!==value) menu.value=value;
+  }
+  $('sleepClock').hidden=e.idle_remaining_s==null;
+  if (e.idle_remaining_s!=null) {
+    const left=Math.ceil(e.idle_remaining_s);
+    put('sleepClock',tr('절전까지 ','Sleep in ')+[Math.floor(left/60),left%60].map(v=>String(v).padStart(2,'0')).join(':'));
+  }
+  if (!['standby','error'].includes(e.state)) draftPolicy=false;
+  if (!applying && !draftPolicy) {
+    $('preset').value = e.preset;
+    $('prefillMode').value = e.prefill_mode;
+  }
+  canSave = !!e.cached_tokens && e.snapshot_available!==false;
+  const used = slots.filter(s => s.tokens);
+  const summary = tr('슬롯 ','Slots ')+used.length+'/3';
+  const labels = used.map(s => (s.active?'GPU ':'RAM ')+(s.label==='WEB'?tr('웹','WEB'):s.label)+' '+n(s.tokens)+tok()).join(' · ');
+  $('slots').title = labels;
+  $('slots').setAttribute('aria-label',summary+' '+labels);
+  $('slots').replaceChildren(summary,...slots.map(s =>
+    make('i',null,s.tokens?(s.active?'gpuSlot':'ramSlot'):'')));
+  put('diskCount',tr('저장 ','Snapshots ')+count+'/8');
+  state(e.state);
+  put('arch',e.model_arches?.[selection] || e.arch || 'deepseek41');
+  put('tier',policyText()+(e.tc_prefill && $('preset').value!=='exact'?' · TC':''));
+  put('uptime',tr('가동 ','UP ')+duration(e.uptime_s));
+  $('uptime').title = tr('RAM 예열 ','RAM prewarm ')+fixed(e.prewarm_s,2)+seconds();
+  put('gpuName',g.name || 'GPU');
+  function metric(id,value,unit) {
+    const out = $(id);
+    if (out.textContent !== n(value)+unit) out.replaceChildren(n(value),make('small',unit));
+  }
+  metric('util',g.util_pct,'%');
+  metric('heat',g.temp_c,'°C');
+  metric('power',g.power_w,' / '+n(g.power_limit_w)+' W');
+  metric('clock',g.clock_mhz,'MHz');
+  graph(series,'gpu_util','utilLine');
+  graph(series,'temp_c','tempLine');
+  gauge('vram',g.vram_used_mib,g.vram_total_mib);
+  gauge('ram',h.ram_used_mib,h.ram_total_mib);
+  put('cpu','CPU '+n(h.cpu_pct)+'%');
+  put('total',n(e.total_experts)+tr('개',' experts'));
+  const disk = e.gpu_experts == null || e.host_experts == null ? null : e.total_experts-e.gpu_experts-e.host_experts;
+  [e.gpu_experts,e.host_experts,disk].forEach((count,i) => {
+    width($('expertBar').children[i],100*count/e.total_experts);
+    $('experts').children[i].querySelector('b').textContent = n(count);
+  });
+  put('kv',n(e.cached_tokens)+' / '+n(e.ctx)+tok());
+  $('kv').title = fixed(e.ctx_used_pct,2)+'% · '+fixed(e.timeline_mib)+' MiB';
+  width($('kvBar'),e.ctx_used_pct);
+  put('hit',tr('이전 적중률 ','Last hit rate ')+(last?.prompt_tokens>0 && Number.isFinite(last.cached_tokens)
+    ? fixed(100*last.cached_tokens/last.prompt_tokens)+'%' : '—'));
+  put('mode',a ? sourceLabel(a.source)+' · '+phaseText(a.phase) : last?tr('최근 완료','Last request'):tr('요청 대기','Waiting'));
+  put('prefill',fixed(a ? (a.ttft_s ? a.new_tokens/a.ttft_s : null) : last?.prefill_tok_s));
+  put('decode',fixed(a ? (a.generated_tokens>1?a.live_decode_tok_s:null) : last?.decode_tok_s));
+  put('ttft',fixed((a||last)?.ttft_s,2));
+  $('live').hidden = !a;
+  if (a) put('live',fixed(a.elapsed_s)+seconds()+tr(' · 캐시 ',' · Cached ')+n(a.cached_tokens)+tr(' · 신규 ',' · New ')+n(a.new_tokens)+tr(' · 생성 ',' · Generated ')+n(a.generated_tokens));
+  feed(turns);
+}
+let pollId = 0, timer;
+async function refresh() {
+  const id = ++pollId;
+  clearTimeout(timer);
+  try {
+    const response = await fetch('/api/status',{cache:'no-store',signal:AbortSignal.timeout(3500)});
+    if (!response.ok) throw Error('status');
+    const data = await response.json();
+    if (pollId===id) render(latest=data);
+  } catch {
+    if (pollId===id) disconnected();
+  } finally {
+    if (pollId===id) timer = setTimeout(refresh,1000);
+  }
+}
+function disconnected() {
+  latest=null;
+  renderSpec();
+  $('sleepClock').hidden=true;
+  state('offline');
+  put('uptime',tr('연결 끊김','Offline'));
+  put('mode',tr('마지막 수신값','Last reading'));
+  $('live').hidden = true;
+}
+async function reset(clear) {
+  resetting = true;
+  controls();
+  const result = (ko,en) => {
+    bilingual($('resetStatus'),ko,en);
+    if (clear || $('panel').hidden) notice(ko,en);
+  };
+  try {
+    if (!clear) {
+      const r = await fetch('/api/reset-kv',{method:'POST',signal:AbortSignal.timeout(10000)});
+      if (!r.ok || (await r.json()).cached_tokens!==0) throw Error('reset');
+    }
+    if (clear) {
+      messages = [];
+      chat.querySelectorAll('.msg').forEach(el => el.remove());
+      $('welcome').hidden = false;
+      input.value = '';
+      resize();
+      if (narrow.matches) panel(false);
+      input.focus();
+    }
+    if (clear) result('새 웹 대화를 시작합니다.','New web chat started.');
+    else result('KV 캐시를 초기화했습니다.','KV cache reset.');
+  } catch {
+    result('KV 초기화 실패 · 엔진이 대기 상태일 때 다시 시도하세요.','KV reset failed. Try again when idle.');
+  } finally {
+    resetting = false;
+    controls();
+    refresh();
+  }
+}
+$('clear').onclick = () => reset(true);
+$('reset').onclick = () => reset(false);
+
+// Only create fixed DOM elements. Model text, including fence labels, never becomes HTML.
+function inline(el,text) {
+  let offset = 0;
+  for (const m of text.matchAll(/\x60([^\x60\n]+)\x60|\*\*([^*\n]+)\*\*/g)) {
+    el.append(text.slice(offset,m.index),make(m[1]?'code':'strong',m[1]||m[2]));
+    offset = m.index+m[0].length;
+  }
+  el.append(text.slice(offset));
+  return el;
+}
+function codeBlock(language,source) {
+  const block = make('div',null,'block'), head = make('div',null,'row'), pre = make('pre');
+  const button = make('button');
+  bilingual(button,'복사','Copy');
+  button.onclick = async () => {
+    try {
+      await navigator.clipboard.writeText(source);
+      bilingual(button,'복사됨','Copied');
+    } catch {
+      const range=document.createRange();
+      range.selectNodeContents(pre);
+      getSelection().removeAllRanges();
+      getSelection().addRange(range);
+      bilingual(button,'직접 복사하세요','Copy selection');
+    }
+    setTimeout(()=>bilingual(button,'복사','Copy'),1800);
+  };
+  const label=make('span',language);
+  if (!language) bilingual(label,'코드','Code');
+  head.append(label,button);
+  pre.append(make('code',source));
+  block.append(head,pre);
+  return block;
+}
+function markdown(el,text) {
+  const lines = text.replace(/\r\n?/g,'\n').split('\n');
+  const cells = line => line.trim().replace(/^\||\|$/g,'').split('|').map(x=>x.trim());
+  const fragment = document.createDocumentFragment();
+  let list, paragraph;
+  for (let i=0;i<lines.length;i++) {
+    const line = lines[i], heading = line.match(/^(#{1,6})\s+(.+)/);
+    const item = line.match(/^\s*([-*+]|\d+\.)\s+(.+)/);
+    if (!item) list = null;
+    if (/^\s*\x60{3}/.test(line)) {
+      const start = ++i;
+      while (i<lines.length && !/^\s*\x60{3}\s*$/.test(lines[i])) i++;
+      fragment.append(codeBlock(line.trim().slice(3).trim(),lines.slice(start,i).join('\n')));
+    } else if (line.includes('|') && lines[i+1]?.includes('|') &&
+               cells(lines[i+1]).every(v=>/^:?-{3,}:?$/.test(v))) {
+      const wrap=make('div',null,'tablewrap'), table=make('table');
+      function row(values,tag) {
+        const tr=make('tr');
+        values.forEach(cell=>tr.append(inline(make(tag),cell)));
+        table.append(tr);
+      }
+      row(cells(line),'th');
+      i++;
+      while (lines[i+1]?.includes('|') && !lines[i+1].trim().startsWith('\x60\x60\x60')) row(cells(lines[++i]),'td');
+      wrap.append(table);
+      fragment.append(wrap);
+    } else if (heading) {
+      fragment.append(inline(make('h'+Math.min(4,heading[1].length+1)),heading[2]));
+    } else if (item) {
+      const tag=item[1].endsWith('.')?'ol':'ul';
+      if (list?.localName!==tag) { list=make(tag); fragment.append(list) }
+      list.append(inline(make('li'),item[2]));
+    } else if (line.trim()) {
+      if (!paragraph) { paragraph=make('p'); fragment.append(paragraph) }
+      else paragraph.append('\n');
+      inline(paragraph,line);
+      continue;
+    }
+    paragraph = null;
+  }
+  el.replaceChildren(fragment);
+}
+function resize() {
+  input.style.height='auto';
+  if (input.value) input.style.height=(input.scrollHeight+1)+'px';
+  else input.scrollTop=0;
+  controls();
+}
+input.oninput=resize;
+window.addEventListener('resize',resize);
+input.onkeydown=e=>{
+  if (e.key==='Enter' && !e.shiftKey && !e.isComposing && e.keyCode!==229) {
+    e.preventDefault();
+    send();
+  }
+};
+const tests={ko:[
+  '대규모 언어 모델에서 KV 캐시가 왜 필요한지 한국어로 쉽게 설명해 주세요.',
+  'Python으로 LRU 캐시를 구현해 주세요. 코드와 간단한 테스트, 시간 복잡도를 포함해 주세요.',
+  '다음 기록의 첫 번째, 가운데(100번), 마지막 코드를 순서대로 알려 주세요.\n'+
+  Array.from({length:199},(_,i)=>(i+1)+'번 기록의 확인 코드는 DS-'+(37000+i*91)+'입니다.').join('\n')
+],en:[
+  'Explain in plain English why large language models need a KV cache.',
+  'Implement an LRU cache in Python. Include code, a short test and the time complexity.',
+  'Give the first, middle (100th) and last verification codes in order.\n'+
+  Array.from({length:199},(_,i)=>'Record '+(i+1)+' has verification code DS-'+(37000+i*91)+'.').join('\n')
+]};
+document.querySelectorAll('#tests button').forEach((btn,i)=>btn.onclick=()=>{
+  input.value=tests[lang][i];
+  resize();
+  input.focus();
+});
+$('send').onclick=send;
+$('stop').onclick=()=>controller?.abort();
+async function send() {
+  const text=input.value.trim();
+  if (!text || controller || !ready || resetting || applying) return;
+  controller=new AbortController();
+  notice('');
+  bilingual($('resetStatus'),'','');
+  input.value='';
+  resize();
+  $('welcome').hidden=true;
+  const user={role:'user',content:text}, answer={role:'assistant',content:''};
+  const prompt=$('sysText').value.trim();
+  const history=prompt ? [{role:'system',content:prompt},...messages,user] : [...messages,user];
+  const group=make('article',null,'msg assistant'), think=make('details'), summary=make('summary');
+  const thought=make('div',null,'thought'), body=make('div',null,'markdown'), metrics=make('div',null,'metrics');
+  bilingual(metrics,'프리필 중…','Prefilling…');
+  think.hidden=true;
+  think.append(summary,thought);
+  group.append(make('strong',latest?.engine.arch==='qwen_moe'?'Qwen':'DeepSeek'),think,body,metrics);
+  chat.append(make('div',text,'msg user'),group);
+  chat.scrollTop=chat.scrollHeight;
+  let started,ended,stats,done=false,finish;
+  function updateThink() {
+    if (!started) return;
+    const elapsed=fixed(((ended||performance.now())-started)/1000);
+    bilingual(summary,(ended?'추론 종료':'추론 중')+' · '+elapsed+'초',(ended?'Reasoning complete':'Reasoning')+' · '+elapsed+' s');
+  }
+  const ticker=setInterval(updateThink,250);
+  try {
+    const response=await fetch('/v1/chat/completions',{
+      // The server also accepts X-5090v24-Client from older consoles.
+      method:'POST',headers:{'Content-Type':'application/json','X-QALT-Client':'web'},
+      body:JSON.stringify({model,messages:history,stream:true,stream_options:{include_usage:true},
+        reasoning_effort:$('effort').value,temperature:Number($('temp').value),max_tokens:2048}),
+      signal:controller.signal
+    });
+    if (!response.ok) {
+      const {error}=await response.json();
+      throw Error(error?.message || error || response.status);
+    }
+    const reader=response.body.pipeThrough(new TextDecoderStream()).getReader();
+    let buffer='';
+    while (!done) {
+      const chunk=await reader.read();
+      if (chunk.done) throw Error('incomplete');
+      const follow=chat.scrollHeight-chat.scrollTop-chat.clientHeight<75;
+      const lines=(buffer+chunk.value).split('\n');
+      buffer=lines.pop();
+      let changed=false;
+      for (const line of lines) {
+        if (!line.startsWith('data:')) continue;
+        const payload=line.slice(5).trim();
+        if (payload==='[DONE]') { done=true; break }
+        const event=JSON.parse(payload);
+        if (event.error) throw Error(event.error.message || event.error);
+        if (event.metrics || event.timings) stats={...stats,...event.timings,...event.metrics};
+        const choice=event.choices?.[0], delta=choice?.delta;
+        if (choice?.finish_reason) finish=choice.finish_reason;
+        if (delta?.reasoning_content) {
+          started ??= performance.now();
+          answer.reasoning_content=(answer.reasoning_content || '')+delta.reasoning_content;
+          think.hidden=false;
+          thought.append(delta.reasoning_content);
+          updateThink();
+          bilingual(metrics,'','');
+        }
+        if (delta?.content) {
+          ended ??= performance.now();
+          answer.content+=delta.content;
+          changed=true;
+          bilingual(metrics,'생성 중…','Generating…');
+        }
+      }
+      if (changed) markdown(body,answer.content);
+      if (follow) chat.scrollTop=chat.scrollHeight;
+    }
+    if (!stats || !finish) throw Error('incomplete');
+    messages.push(user,answer);
+    delete metrics.dataset.ko;
+    delete metrics.dataset.en;
+    metrics.replaceChildren();
+    const item = (ko,en,cls,tip) => {
+      const el=make('span',null,cls);
+      bilingual(el,ko,en);
+      if (tip) {
+        el.dataset.koTitle=$(tip).dataset.koTitle;
+        el.dataset.enTitle=$(tip).dataset.enTitle;
+        el.title=tr(el.dataset.koTitle,el.dataset.enTitle);
+      }
+      metrics.append(el);
+    };
+    item('첫 토큰 '+fixed(stats.ttft_s,2)+'초','TTFT '+fixed(stats.ttft_s,2)+' s');
+    item('프리필 '+fixed(stats.prefill_tok_s)+' 토큰/초','Prefill '+fixed(stats.prefill_tok_s)+' tok/s');
+    if (stats.cached_tokens!=null || stats.new_tokens!=null)
+      item('캐시 '+n(stats.cached_tokens)+' / 신규 '+n(stats.new_tokens),'Cached '+n(stats.cached_tokens)+' / New '+n(stats.new_tokens));
+    item('디코드 '+fixed(stats.decode_tok_s)+' 토큰/초','Decode '+fixed(stats.decode_tok_s)+' tok/s');
+    const {rate,acceptance}=specReadings(stats);
+    if (rate) item(rate+' 토큰/단계',rate+' tok/step','specBadge rate','stepRate');
+    if (acceptance!=null) {
+      const pct=fixed(acceptance)+'%';
+      const lookupOnly=stats.mtp_calls===0;
+      item((lookupOnly?'채택률 ':'MTP ')+pct,(lookupOnly?'Spec ':'MTP ')+pct,'specBadge','draftRate');
+    }
+    renderSpec(stats);
+    if (finish==='length') item('토큰 한도 도달','Token limit reached','gold');
+  } catch (e) {
+    if (e.name==='AbortError') bilingual(metrics,'생성을 중지했습니다.','Generation stopped.');
+    else if (e.message.includes('maximum context')) bilingual(metrics,'컨텍스트 한도 초과 · 새 대화를 시작하세요.','Context limit exceeded. Start a new chat.');
+    else if (e.message==='incomplete') bilingual(metrics,'응답 도중 연결이 끊겼습니다.','Response interrupted.');
+    else bilingual(metrics,'요청 실패 · 엔진 상태를 확인하세요.','Request failed. Check engine status.');
+    metrics.classList.add('gold');
+    if (!input.value) { input.value=text; resize() }
+  } finally {
+    ended ??= performance.now();
+    updateThink();
+    clearInterval(ticker);
+    controller=null;
+    controls();
+    refresh();
+    if (chat.scrollHeight-chat.scrollTop-chat.clientHeight<100) chat.scrollTop=chat.scrollHeight;
+    if (!narrow.matches && document.activeElement!==$('sysText')) input.focus();
+  }
+}
+translate(lang);
+refresh();
+</script>
+</body>
+</html>

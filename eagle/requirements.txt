@@ -1,0 +1,3 @@
+# Optional MTP draft-head training
+torch>=2.4
+numpy>=1.26

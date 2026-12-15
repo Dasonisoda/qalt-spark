@@ -1,0 +1,58 @@
+{
+  "host": "127.0.0.1",
+  "port": 8089,
+  "preset": "fast",
+  "prefill_mode": "vram-only",
+  "ctx": 65536,
+  "auto_load": true,
+  "idle_unload_min": 20,
+  "drives": [],
+  "vram_guard_mib": 10000,
+  "hooks": {},
+  "models": {
+    "deepseek-v4.1-flash-1214-iq2-xxs": {
+      "arch": "deepseek41",
+      "quant": "IQ2_XXS",
+      "pack_dir": "models/ds1214",
+      "base_file": "models/ds1214/base.5090v24",
+      "stripe_ratio": [
+        61,
+        39
+      ],
+      "tokenizer_dir": "models/ds1214/tokenizer",
+      "chat_template": "models/ds1214/tokenizer/chat_template.jinja",
+      "eagle_path": "eagle/eagle_1214.bin",
+      "prompt_lookup": true,
+      "mtp_max": 1,
+      "spec_min_p": 0.85,
+      "fill_expert_cache": true
+    },
+    "qwen3.8-flash-next-iq3-xxs": {
+      "arch": "qwen_moe",
+      "mtp_dir": "",
+      "mtp_cache_experts": 96,
+      "mtp_max": 4,
+      "spec_max": 7,
+      "spec_min_p": 0.45,
+      "prompt_lookup": true,
+      "quant": "IQ3_XXS",
+      "shards": [
+        "models/Qwen3.8-Flash-Next-GSQ-RCO-abliterated-IQ3_XXS-00001-of-00002.gguf",
+        "models/Qwen3.8-Flash-Next-GSQ-RCO-abliterated-IQ3_XXS-00002-of-00002.gguf"
+      ],
+      "expert_rank": "src/qwen_rank.txt",
+      "preset": "balanced",
+      "prefill_mode": "cap16",
+      "gpu_mib": 17920,
+      "ram_mib": 40960
+    },
+    "local-gguf": {
+      "arch": "generic_gguf",
+      "quant": "Q4_K_M",
+      "kv_type": "int8",
+      "shards": [
+        "models/your-model.gguf"
+      ]
+    }
+  }
+}
