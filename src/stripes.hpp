@@ -1,6 +1,7 @@
 #pragma once
 #include "async_disk.hpp"
 #include "expert_cache.hpp"
+#include "prefill_cache.hpp"
 #include <limits>
 namespace tc {
 using Tier=ExpertTier<N>;
@@ -41,6 +42,8 @@ struct Striped {
     Byte* streaming=nullptr;
     Byte* extraSlots=nullptr;
     int extraCount=0;
+    // Let long prompts claim slots that never held an expert.
+    bool fillEmpty=false;
     uint64_t bypasses=0;
     ~Striped(){if(streaming)std::fprintf(stderr,"admission_bypasses=%llu\n",(unsigned long long)bypasses);}
     explicit Striped(Index& idx,Pool& gpu,int ramMiB=-1){
@@ -124,7 +127,31 @@ struct Striped {
         uint64_t cycle=0,availableBytes=slice*L;
         bool shortLayer=false;
         for(auto& r:layers){cycle+=r.bytes;shortLayer|=r.entries.size()<U;}
-        if(shortLayer){
+        // Both options apply only without a host tier (ramMiB==0).
+        bool encoderCache=ramMiB==0&&qalt_os::env_str("TC_SPARK_ENCODER_CACHE")=="1";
+        fillEmpty=encoderCache||(ramMiB==0&&qalt_os::env_str("TC_SPARK_FILL_EMPTY")=="1");
+        std::array<size_t,L> quota{};
+        if(encoderCache){
+            std::array<uint64_t,L> sizes{};
+            for(int l=0;l<L;l++)sizes[l]=layers[l].bytes;
+            encoderCache=encoderFirst(sizes,availableBytes,EncoderLayers,U,N,quota);
+            if(!encoderCache)std::fprintf(stderr,"encoder_cache=fallback\n");
+        }
+        if(encoderCache){
+            // Same byte range as the equal slices, packed in layer order. Every
+            // layer keeps U slots, so the verification width is unchanged.
+            auto ptr=gpu.data.ptr+base,end=ptr+availableBytes;
+            size_t encoder=0,decoder=0;
+            for(int l=0;l<L;l++){
+                auto& r=layers[l];
+                r.device=ptr;ptr+=quota[l]*r.bytes;
+                r.entries.slots.resize(quota[l]);
+                (l<EncoderLayers?encoder:decoder)+=quota[l];
+            }
+            require(ptr<=end,"encoder cache exceeds the expert pool");
+            std::fprintf(stderr,"encoder_slots=%zu decoder_slots=%zu unused_mib=%zu\n",
+                         encoder,decoder,size_t(end-ptr)/MiB);
+        }else if(shortLayer){
             auto ptr=gpu.data.ptr+base;
             size_t slots=std::min<uint64_t>(N,availableBytes/cycle);
             // Distribute the remainder by cumulative byte budget.

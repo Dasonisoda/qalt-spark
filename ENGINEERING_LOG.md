@@ -1,5 +1,7 @@
 # QALT-Spark 엔지니어링 작업 일지 (DGX Spark / GX10 `sm_121a`)
 
+> **2026-12-16 프리필 후속 실험**. [GX10 측정 결과와 실행 방법](docs/SPARK_PREFILL.md)에 `server-prefill` 경로를 정리했다. 이 문서의 1~9절은 변경 전 기록이다. 당시의 디코드 적중률과 프리필 중 실제로 채워진 전문가 슬롯 수는 별개다.
+
 > 목적: Windows x64 전용 `kea9997/QALT`를 **NVIDIA Grace Blackwell GB10 (DGX Spark / ASUS Ascent GX10, 128 GB 통합메모리, `aarch64`, `sm_121a`, CUDA 13.0, 단일 NVMe)** 환경에 맞게 포팅·최적화하고, **223 GB `DeepSeek-V4.1-Flash-1214`**를 1 Spark에서 실용 속도로 굴린 전 과정과 실측 데이터를 기록.
 
 ---

@@ -352,7 +352,15 @@ struct LayerPrefill {
         int freeHost=0,freeGpu=0;
         for(auto slot:h.slots)freeHost+=slot.used!=epoch;
         for(auto slot:v.slots)freeGpu+=slot.used!=epoch;
-        if(preserve)freeGpu=freeHost=0;
+        if(preserve){
+            freeGpu=freeHost=0;
+            // Opt-in: the most used cold routes may take unused slots and
+            // upload in place. Residents keep their slot, age and count. Skip
+            // zero-SSD budgets, where a seeded layer would turn on the mask.
+            if(pool.fillEmpty&&!zero)admitEmpty(v,cold,[&](Job& job){
+                job.device=v.put(job.id,epoch,&reports[job.tiles[0].pos[0]*L+l]);
+            });
+        }
         // Protect every hit for this epoch. Admit frequent cold routes first.
         // Remaining experts stream through independent host and device rings.
         for(auto job:cold){

@@ -4,6 +4,7 @@
 #include "spark.cuh"
 #include "eagle.cuh"
 #include "engram.hpp"
+#include "ced_prefill.hpp"
 #include "layer_prefill.cuh"
 #include "self_spec.cuh"
 #include "hidden.hpp"
@@ -92,6 +93,7 @@ struct Decoder {
     GraphSegment prefix[2][B][L],suffix[2][B][L];
     bool graphs=qalt_os::env_has("TC_GRAPHS");
     EngramReads lookups;
+    std::unique_ptr<Arena> nextEngram;
     std::ofstream trace;
     std::filesystem::path tracePath;
     bool savedPrompt=false,logitsSaved=false;
@@ -568,7 +570,8 @@ struct Decoder {
         if(dump)for(int i=0;i<kept;i++)dump->append(d+i,tokens[i],output[i]);
         pos+=kept;return kept;
     }
-    int prefill(const int* tokens,int n,float* logits,TwinResult* reports,uint64_t* stats){
+    int prefill(const int* tokens,int n,float* logits,TwinResult* reports,uint64_t* stats,
+                bool encoderOnly=false,bool publish=true,bool staged=false,int following=0){
         require(layer&&n>0&&n<=maxCtx-pos,"invalid layer prefill");
         auto s=t.compute.s;
         auto tile=(Work*)t.workspace.ptr;
@@ -587,13 +590,24 @@ struct Decoder {
             // Resolve layer 14's immutable rows while layers 0..13 run.
             // The future joins before the first consumer and on every unwind.
             bool overlap=t.turbo&&layer->tc&&count>=128;
-            auto collect=[&](int first,int last,int i,int rows){
+            auto collect=[&](Byte* dst,int at,int first,int last,int i,int rows){
                 if(lookups.occupied>57344)lookups.clear();
                 for(int a=first;a<last;a++)for(int j=0;j<rows;j++)
-                    forRows(a,pos+i+j,[&](int c,uint64_t off){lookups.issue(a,j,c,off);});
+                    forRows(a,at+i+j,[&](int c,uint64_t off){lookups.issue(a,j,c,off);});
                 for(int a=first;a<last;a++)for(int j=0;j<rows;j++)
-                    std::memcpy(layer->engram(a,i+j),lookups.collect(a,j,t.prof),sizeof(d->eg));
+                    std::memcpy(dst+(a*CHUNK+i+j)*sizeof(d->eg),lookups.collect(a,j,t.prof),sizeof(d->eg));
             };
+            // Only one thread at a time may drive the Engram file and row
+            // cache. Stage into the inactive pinned slab, never the DMA source.
+            std::future<void> ahead;
+            auto startNext=[&]{
+                if(!following)return;
+                ahead=std::async(std::launch::async,[&,at=pos+count]{
+                    for(int a=0;a<2;a++)for(int i=0;i<following;i+=B)
+                        collect(nextEngram->ptr,at,a,a+1,i,std::min(B,following-i));
+                });
+            };
+            if(staged)startNext();
             for(int i=0;i<count;i+=B){
                 int rows=std::min(B,count-i);
                 for(int j=0;j<rows;j++){
@@ -602,19 +616,22 @@ struct Decoder {
                     embed<<<20,256,0,s>>>(d+j);
                 }
                 moveRows<true><<<dim3(D/256,rows),256,0,s>>>(d,layer->r+i,nullptr,nullptr);
-                collect(0,overlap?1:2,i,rows);
+                if(!staged)collect(layer->eg.ptr,pos,0,overlap?1:2,i,rows);
             }
             std::future<void> late;
-            if(overlap)late=std::async(std::launch::async,[&]{
-                for(int i=0;i<count;i+=B)collect(1,2,i,std::min(B,count-i));
+            if(!staged&&overlap)late=std::async(std::launch::async,[&]{
+                for(int i=0;i<count;i+=B)collect(layer->eg.ptr,pos,1,2,i,std::min(B,count-i));
             });
             pf.mark(s,PrefillTimes::Embed);
             int seed=draft&&n==count?std::min(count,DraftTail):0;
-            for(int l=0;l<L;l++){
+            for(int l=0;l<(encoderOnly?21:L);l++){
                 auto& b=blocks[l];
-                if(l==14&&late.valid())late.get();
+                if(l==14&&!staged){
+                    if(late.valid())late.get();
+                    startNext();
+                }
                 if(layer->tc)layer->tc->attention(l,b,pos,count,(PrefillRow*)layer->w,timeline,store.banks,
-                    d->freq[l>=2],layer->w,(float*)t.norms.ptr+l*D,layer->r,layer->engram(l==1?0:1,0),capture,lookups.width==110);
+                    d->freq[l>=2],layer->w,(float*)t.norms.ptr+l*D,layer->r,layer->engram(l==1?0:1,0),capture,lookups.width==110,encoderOnly&&l==20);
                 else for(int i=0;i<count;i+=B){
                     int rows=std::min(B,count-i);
                     dim3 grid(D/256,rows);
@@ -631,6 +648,7 @@ struct Decoder {
                     moveRows<true><<<grid,256,0,s>>>(d,layer->r+i,layer->w+i,tile,capture);
                 }
                 pf.mark(s,PrefillTimes::Dense);
+                if(encoderOnly&&l==20)break;
                 layer->run(t,l,count,reports,stats,capture);
                 if(spark&&l>=37)
                     tap_mean<<<dim3(D/256,count),256,0,s>>>(layer->r,(float*)promptTaps->ptr+(l-37)*D,3*D);
@@ -669,9 +687,21 @@ struct Decoder {
                 norm<<<1,256,0,s>>>(d->x,out_norm,D);
                 draft->publish(d,pos+at,history[pos+at]);
             }
+            if(ahead.valid()){
+                ahead.get();
+                std::swap(layer->eg.ptr,nextEngram->ptr);
+            }
             pos+=count;n-=count;reports+=count*L;
-            if(!n)moveRows<false><<<dim3(D/256,1),256,0,s>>>(d,layer->r+count-1,nullptr,nullptr);
-            if(!n||pos%interval==0)saveTurn();
+            if(publish){
+                if(!n)moveRows<false><<<dim3(D/256,1),256,0,s>>>(d,layer->r+count-1,nullptr,nullptr);
+                if(!n||pos%interval==0)saveTurn();
+            }
+        }
+        if(!publish){
+            // Do not publish a checkpoint or logits until the full tail is valid.
+            check(cudaStreamSynchronize(s));
+            pf.flush(s,true);
+            return 0;
         }
         collapse<<<20,256,0,s>>>(d->h,&d->b,d->x);
         norm<<<1,256,0,s>>>(d->x,out_norm,D);

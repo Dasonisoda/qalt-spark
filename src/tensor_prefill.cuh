@@ -15,6 +15,7 @@ struct RowFields {
 struct alignas(16) PrefillRow:RowFields { Byte pad[sizeof(Work)-sizeof(RowFields)]; };
 static_assert(sizeof(PrefillRow)==sizeof(Work)&&sizeof(RowFields)<=offsetof(Work,tickets));
 static_assert(offsetof(Work,x)+sizeof(Work::x)<=sizeof(RowFields::q));
+static_assert(offsetof(RowFields,indexQ)%16==0&&sizeof(PrefillRow)%16==0);
 constexpr int stridePF=sizeof(Work)/4;
 template<bool save>
 __global__ void swapResidual(PrefillRow* rows,Residual* res,Work* w,bool capture){
@@ -162,12 +163,160 @@ __global__ void scoresTC(const PrefillRow* t,Timeline* kv,int src,int pos,int ra
     }
     if(!lane)scores[r]=score;
 }
-__global__ void blocksTC(const float* scores,float* out,int stride,int pos){
+// Exact bitwise sum32 leaf/tree step for 2 heads x 2 keys x 4 channels.
+// Mode: 0 = assign L(BOff), 1 = acc += L(BOff), 2 = acc += (t1 + L(BOff)),
+//       3 = acc += (t2 + (t1 + L(BOff))).
+template<int Mode,int BOff>
+__device__ __forceinline__ void indexStep4(
+    const float4 (&sKey)[32][65],int lane,
+    const float4* __restrict__ q0,const float4* __restrict__ q1,
+    float (&acc)[2][2][4],[[maybe_unused]] const float (&t1)[2][2][4],
+    [[maybe_unused]] const float (&t2)[2][2][4]){
+    float4 a0[2],a1[2],a2[2],a3[2];
+    a0[0]=__ldg(q0+(BOff>>2));
+    a1[0]=__ldg(q0+((BOff+32)>>2));
+    a2[0]=__ldg(q0+((BOff+64)>>2));
+    a3[0]=__ldg(q0+((BOff+96)>>2));
+    a0[1]=__ldg(q1+(BOff>>2));
+    a1[1]=__ldg(q1+((BOff+32)>>2));
+    a2[1]=__ldg(q1+((BOff+64)>>2));
+    a3[1]=__ldg(q1+((BOff+96)>>2));
+    #pragma unroll
+    for(int c=0;c<4;c++){
+        float4 k0=sKey[BOff+c][lane];
+        float4 k1=sKey[BOff+c][lane+32];
+        #pragma unroll
+        for(int u=0;u<2;u++){
+            float qx=c==0?a0[u].x:c==1?a0[u].y:c==2?a0[u].z:a0[u].w;
+            float qy=c==0?a1[u].x:c==1?a1[u].y:c==2?a1[u].z:a1[u].w;
+            float qz=c==0?a2[u].x:c==1?a2[u].y:c==2?a2[u].z:a2[u].w;
+            float qw=c==0?a3[u].x:c==1?a3[u].y:c==2?a3[u].z:a3[u].w;
+            float d0=fmaf(k0.x,qx,0.f);
+            d0=fmaf(k0.y,qy,d0);
+            d0=fmaf(k0.z,qz,d0);
+            d0=fmaf(k0.w,qw,d0);
+            float d1=fmaf(k1.x,qx,0.f);
+            d1=fmaf(k1.y,qy,d1);
+            d1=fmaf(k1.z,qz,d1);
+            d1=fmaf(k1.w,qw,d1);
+            if constexpr(Mode==0){
+                acc[u][0][c]=d0;
+                acc[u][1][c]=d1;
+            }else if constexpr(Mode==1){
+                acc[u][0][c]=__fadd_rn(acc[u][0][c],d0);
+                acc[u][1][c]=__fadd_rn(acc[u][1][c],d1);
+            }else if constexpr(Mode==2){
+                acc[u][0][c]=__fadd_rn(acc[u][0][c],__fadd_rn(t1[u][0][c],d0));
+                acc[u][1][c]=__fadd_rn(acc[u][1][c],__fadd_rn(t1[u][1][c],d1));
+            }else{
+                acc[u][0][c]=__fadd_rn(acc[u][0][c],__fadd_rn(t2[u][0][c],__fadd_rn(t1[u][0][c],d0)));
+                acc[u][1][c]=__fadd_rn(acc[u][1][c],__fadd_rn(t2[u][1][c],__fadd_rn(t1[u][1][c],d1)));
+            }
+        }
+    }
+}
+// Full-scoring tiled kernel (opt-in TC_SPARK_INDEX_TILE=1, unmasked batches only).
+// Loads 64 keys once into shared memory for up to 8*QM queries and evaluates each
+// head in a single lane with exact bitwise FMA and sum32 reduction tree order.
+template<int QM>
+__global__ __launch_bounds__(256,2)
+void scoresTiledTC(const PrefillRow* __restrict__ t,const Timeline* __restrict__ kv,
+                   int src,int pos,int ratio,int z,float* __restrict__ scores,int stride){
+    constexpr int BK=64,BQ=8*QM;
+    int rBase=blockIdx.x*BK,qBase=blockIdx.y*BQ;
+    int tileMaxCount=(pos+min(qBase+BQ,z))/ratio;
+    if(tileMaxCount<=TOP||rBase>=tileMaxCount)return;
+    __shared__ float4 sKey[32][BK+1];
+    int warp=threadIdx.x>>5,lane=threadIdx.x&31;
+    const IndexKey* keys=kv->banks.indexKeys[src];
+    #pragma unroll
+    for(int k=0;k<8;k++){
+        int localK=warp*8+k,r=rBase+localK;
+        float4 v=make_float4(0.f,0.f,0.f,0.f);
+        if(r<tileMaxCount){
+            const float* kp=keys[r].x;
+            v.x=__ldg(kp+lane);
+            v.y=__ldg(kp+lane+32);
+            v.z=__ldg(kp+lane+64);
+            v.w=__ldg(kp+lane+96);
+        }
+        sKey[lane][localK]=v;
+    }
+    __syncthreads();
+    #pragma unroll 1
+    for(int m=0;m<QM;m++){
+        int qIdx=qBase+m*8+warp;
+        if(qIdx>=z)break;
+        int qCount=(pos+qIdx+1)/ratio;
+        if(qCount<=TOP||rBase>=qCount)continue;
+        const PrefillRow* row=t+qIdx;
+        float score0=0.f,score1=0.f;
+        #pragma unroll 1
+        for(int h=0;h<32;h+=2){
+            const float4* q0=reinterpret_cast<const float4*>(row->indexQ[h]);
+            const float4* q1=reinterpret_cast<const float4*>(row->indexQ[h+1]);
+            float acc[2][2][4],a4[2][2][4],tmp[2][2][4];
+            indexStep4<0, 0>(sKey,lane,q0,q1,acc,tmp,a4);
+            indexStep4<1,16>(sKey,lane,q0,q1,acc,tmp,a4);
+            indexStep4<0, 8>(sKey,lane,q0,q1,tmp,tmp,a4);
+            indexStep4<2,24>(sKey,lane,q0,q1,acc,tmp,a4);
+            indexStep4<0, 4>(sKey,lane,q0,q1, a4,tmp,a4);
+            indexStep4<1,20>(sKey,lane,q0,q1, a4,tmp,a4);
+            indexStep4<0,12>(sKey,lane,q0,q1,tmp,tmp,a4);
+            indexStep4<3,28>(sKey,lane,q0,q1,acc,tmp,a4);
+            #pragma unroll
+            for(int u=0;u<2;u++){
+                float w=__ldg(row->indexWeights+h+u)/64.f;
+                float dot0=__fadd_rn(__fadd_rn(acc[u][0][0],acc[u][0][2]),
+                                     __fadd_rn(acc[u][0][1],acc[u][0][3]));
+                float dot1=__fadd_rn(__fadd_rn(acc[u][1][0],acc[u][1][2]),
+                                     __fadd_rn(acc[u][1][1],acc[u][1][3]));
+                score0=fmaf(fmaxf(0.f,dot0),w,score0);
+                score1=fmaf(fmaxf(0.f,dot1),w,score1);
+            }
+        }
+        float* dst=scores+size_t(qIdx)*stride;
+        int r0=rBase+lane,r1=rBase+32+lane;
+        if(r0<qCount)dst[r0]=score0;
+        if(r1<qCount)dst[r1]=score1;
+    }
+}
+inline void launchScoresTiled(const PrefillRow* t,const Timeline* kv,int src,int pos,
+                              int ratio,int z,int count,float* scores,int stride,cudaStream_t s){
+    int keyTiles=(count+63)/64;
+    if(z>=32&&size_t(keyTiles)*size_t((z+31)/32)>=192)
+        scoresTiledTC<4><<<dim3(keyTiles,(z+31)/32),256,0,s>>>(t,kv,src,pos,ratio,z,scores,stride);
+    else if(z>=16&&size_t(keyTiles)*size_t((z+15)/16)>=96)
+        scoresTiledTC<2><<<dim3(keyTiles,(z+15)/16),256,0,s>>>(t,kv,src,pos,ratio,z,scores,stride);
+    else
+        scoresTiledTC<1><<<dim3(keyTiles,(z+7)/8),256,0,s>>>(t,kv,src,pos,ratio,z,scores,stride);
+}
+struct IndexTilePlan {int start,step;};
+inline IndexTilePlan planIndexTile(int pos,int n,int ratio,int l,size_t spaceBytes){
+    int firstActive=std::max(0,(TOP+1)*ratio-1-pos);
+    if(firstActive>=n)return {n,1};
+    int active=n-firstActive;
+    int maxCount=(pos+n)/ratio;
+    bool needBlocks=l==20&&maxCount>KEEP_BLOCKS*BLOCK_KEYS;
+    size_t perRow=size_t(maxCount)+(needBlocks?size_t((maxCount+BLOCK_KEYS-1)/BLOCK_KEYS):0);
+    size_t spaceFloats=spaceBytes/sizeof(float);
+    int maxStep=std::max(1,int(std::min<size_t>(size_t(active),std::min<size_t>(size_t(CHUNK),spaceFloats/perRow))));
+    int tiles=(active+maxStep-1)/maxStep;
+    int balanced=(active+tiles-1)/tiles;
+    if(tiles>1){
+        int align32=(balanced+31)&~31;
+        int align8=(balanced+7)&~7;
+        if(align32<=maxStep&&active-(tiles-1)*align32>=(align32+1)/2)balanced=align32;
+        else if(align8<=maxStep&&active-(tiles-1)*align8>=(align8+1)/2)balanced=align8;
+    }
+    return {firstActive,balanced};
+}
+__global__ void blocksTC(const float* scores,float* out,int stride,int pos,int outStride=CTX/BLOCK_KEYS){
     int j=blockIdx.y,b=blockIdx.x*256+threadIdx.x,first=b*BLOCK_KEYS,count=pos+j+1;
     if(first>=count)return;
     float peak=-CUDART_INF_F;
     for(int i=first;i<min(first+BLOCK_KEYS,count);i++)peak=fmaxf(peak,scores[size_t(j)*stride+i]);
-    out[size_t(j)*(CTX/BLOCK_KEYS)+b]=first+BLOCK_KEYS>=count?CUDART_INF_F:peak;
+    out[size_t(j)*outStride+b]=first+BLOCK_KEYS>=count?CUDART_INF_F:peak;
 }
 constexpr int Span=W+TOP;
 __global__ void packKVTC(const Timeline* kv,int pos,int l,int src,__half* out,int width){
@@ -212,11 +361,18 @@ struct TensorPrefill {
     static constexpr size_t spaceBytes=324*MiB;
     Arena space{spaceBytes},mapping{CHUNK*K*sizeof(RowMap)},hostMap{CHUNK*K*sizeof(RowMap),true};
     int mapped=0,threshold=1,fusedLimit=16;
+    bool sparkIndex=false,sparkIndexTile=false;
     cublasHandle_t blas{};
     cudaStream_t s;
     PrefillTimes& times;
     static void ok(cublasStatus_t x){require(x==CUBLAS_STATUS_SUCCESS,"prefill cuBLAS status "+std::to_string(int(x)));}
     TensorPrefill(cudaStream_t stream,PrefillTimes& pf):s(stream),times(pf){
+        auto envOn=[](const char* name){
+            auto v=qalt_os::env_str(name);
+            return !v.empty()&&v!="0";
+        };
+        sparkIndex=envOn("TC_SPARK_INDEX");
+        sparkIndexTile=envOn("TC_SPARK_INDEX_TILE");
         auto val=qalt_os::env_str("TC_PREFILL_THRESHOLD");
         if(!val.empty()){
             require(val.size()<12,"invalid threshold");threshold=std::stoi(val);
@@ -338,7 +494,7 @@ struct TensorPrefill {
     }
     template<class Block>
     void attention(int l,const Block& b,int pos,int n,PrefillRow* t,Timeline* kv,const Banks& banks,
-                   const float* freq,Work* w,const float* fn,Residual* r,Byte* eg,bool capture,bool q3=false){
+                   const float* freq,Work* w,const float* fn,Residual* r,Byte* eg,bool capture,bool q3=false,bool bankOnly=false){
         dim3 grid(D/256,n);
         swapResidual<false><<<grid,256,0,s>>>(t,r,w,capture);
         if(b.eg){
@@ -349,12 +505,14 @@ struct TensorPrefill {
             times.mark(s,PrefillTimes::Embed);
         }
         mixNorm<false><<<dim3(25,n),256,0,s>>>(t,b.af,b.as,b.ab,b.an,w);
-        project(b.qa,t->x,t->qr,D,1280,n,8);
-        norm<<<dim3(1,n),256,0,s>>>(t->qr,b.qn,1280,stridePF);
-        project(b.qb,t->qr,t->q,1280,32768,n);
+        if(!bankOnly){
+            project(b.qa,t->x,t->qr,D,1280,n,8);
+            norm<<<dim3(1,n),256,0,s>>>(t->qr,b.qn,1280,stridePF);
+            project(b.qb,t->qr,t->q,1280,32768,n);
+        }
         project(b.kv,t->x,t->key,D,HD,n,8);
         norm<<<dim3(1,n),256,0,s>>>(t->key,b.kn,HD,stridePF);
-        rotate<<<dim3(64,n),512,0,s>>>(t->q,freq,pos,0,false,nullptr,nullptr,stridePF);
+        if(!bankOnly)rotate<<<dim3(64,n),512,0,s>>>(t->q,freq,pos,0,false,nullptr,nullptr,stridePF);
         times.mark(s,PrefillTimes::Dense);
         int src=l<8?0:l<14?1:l<20?2:3,ratio=l<20?2:1;
         if(b.ck){
@@ -378,6 +536,16 @@ struct TensorPrefill {
                 rotate<<<dim3(1,rows),512,0,s>>>(c,freq,first*ratio,2,false,nullptr,banks.longkv[src]+first,stridePF*ratio,ratio);
             }
         }
+        if(bankOnly){
+            // Layer 20 is the last source of global keys. Future queries also
+            // need its last local window, but no earlier decoder outputs.
+            require(l==20&&b.ck&&b.ik,"invalid CED source");
+            int rows=std::min(n,W),first=n-rows;
+            rotate<<<dim3(1,rows),512,0,s>>>((t+first)->key,freq,pos+first,1,false,
+                kv->ring[l],nullptr,stridePF,1,pos+first);
+            check(cudaGetLastError());
+            return;
+        }
         if(b.iq&&(pos+n)/ratio>TOP){
             project(b.iq,t->qr,t->indexQ[0],1280,4096,n,30);
             project(b.iw,t->x,t->indexWeights,D,32,n,30);
@@ -386,14 +554,30 @@ struct TensorPrefill {
                 ? int(spaceBytes / (sizeof(float) * (size_t(CTX) + size_t(CTX / BLOCK_KEYS))))
                 : 512;
             static_assert(idxStep >= 1);
-            for(int i=0;i<n;i+=idxStep){
-                int z=std::min(n-i,idxStep),count=(pos+i+z)/ratio;
+            IndexTilePlan plan=sparkIndex?planIndexTile(pos,n,ratio,l,spaceBytes):IndexTilePlan{0,idxStep};
+            for(int i=plan.start;i<n;i+=plan.step){
+                int z=std::min(n-i,plan.step),count=(pos+i+z)/ratio;
                 if(count<=TOP)continue;
-                auto scores=(float*)space.ptr,blocks=scores+size_t(idxStep)*CTX;
-                scoresTC<<<dim3((count+3)/4,z),128,0,s>>>(t+i,kv,src,pos+i,ratio,l,scores,count);
-                if(l==20&&count>KEEP_BLOCKS*BLOCK_KEYS){
-                    blocksTC<<<dim3((count+2047)/2048,z),256,0,s>>>(scores,blocks,count,pos+i);
-                    indexSelect<<<z,512,0,s>>>(blocks,0,nullptr,kv->candidates[0],CTX/BLOCK_KEYS,pos+i,1,kv);
+                auto scores=(float*)space.ptr;
+                bool useBlocks=l==20&&count>KEEP_BLOCKS*BLOCK_KEYS;
+                int blockStride=sparkIndex?(count+BLOCK_KEYS-1)/BLOCK_KEYS:(CTX/BLOCK_KEYS);
+                size_t scoresFloats=sparkIndex?size_t(z)*size_t(count):size_t(idxStep)*size_t(CTX);
+                if(sparkIndex&&useBlocks){
+                    size_t alignedEnd=(scoresFloats+31)&~size_t(31);
+                    if(alignedEnd+size_t(z)*size_t(blockStride)<=spaceBytes/sizeof(float))
+                        scoresFloats=alignedEnd;
+                }
+                require(scoresFloats+(useBlocks?size_t(z)*size_t(blockStride):0)<=spaceBytes/sizeof(float),
+                        "index scratch overflow");
+                auto blocks=scores+scoresFloats;
+                bool fullScoring=l<=20||count<=KEEP_BLOCKS*BLOCK_KEYS;
+                if(sparkIndexTile&&fullScoring&&z>=4)
+                    launchScoresTiled(t+i,kv,src,pos+i,ratio,z,count,scores,count,s);
+                else
+                    scoresTC<<<dim3((count+3)/4,z),128,0,s>>>(t+i,kv,src,pos+i,ratio,l,scores,count);
+                if(useBlocks){
+                    blocksTC<<<dim3((count+2047)/2048,z),256,0,s>>>(scores,blocks,count,pos+i,blockStride);
+                    indexSelect<<<z,512,0,s>>>(blocks,0,nullptr,kv->candidates[0],blockStride,pos+i,1,kv);
                 }
                 indexSelect<<<z,512,0,s>>>(scores,0,nullptr,nullptr,count,pos+i,ratio,kv);
             }

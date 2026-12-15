@@ -458,6 +458,13 @@ extern "C" int qalt_prepare_prefix(ArchRunner* r,const int* x,int n){
 extern "C" int qalt_prefill(ArchRunner* r,const int* x,int n,float* y,TwinResult* t,uint64_t* s){
     return invokeRunner(r,[&]{require(x&&y&&n>0&&n<=r->spec.max_ctx,"invalid suffix");return r->prefill(x,n,y,t,s);});
 }
+extern "C" int qalt_prefill_ced(ArchRunner* r,const int* x,int n,float* y,int (*progress)(int)){
+    return invokeRunner(r,[&]{
+        auto ds=dynamic_cast<arch_deepseek41*>(r);
+        require(ds&&x&&y&&n>0,"invalid CED prefill");
+        return ds->prefillSegment(x,n,y,progress);
+    });
+}
 extern "C" int qalt_eval(ArchRunner* r,const int* x,int n,float* y){
     return invokeRunner(r,[&]{require(x&&y&&n>0,"invalid eval");return r->eval(x,n,y);});
 }

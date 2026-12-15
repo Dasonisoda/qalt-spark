@@ -38,6 +38,9 @@ TWIN_API const ModelSpec* qalt_spec(ArchRunner*);
 TWIN_API int qalt_stats(ArchRunner*,QaltStats*);
 TWIN_API int qalt_prepare_prefix(ArchRunner*,const int*,int);
 TWIN_API int qalt_prefill(ArchRunner*,const int*,int,float*,TwinResult*,uint64_t*);
+// DeepSeek segment ending at a prompt or snapshot boundary. Returns rows
+// skipped in layers 21..39, -2 on cancellation. Callback must not re-enter.
+TWIN_API int qalt_prefill_ced(ArchRunner*,const int*,int,float*,int (*progress)(int));
 // Generic GGUF also supports predict=1 for a device-side greedy choice.
 TWIN_API int qalt_step(ArchRunner*,int,int,TwinResult*);
 TWIN_API int qalt_eval(ArchRunner*,const int*,int,float*);

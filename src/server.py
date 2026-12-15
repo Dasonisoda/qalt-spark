@@ -47,6 +47,8 @@ def _popen_nw_kwargs():
 
 
 SPEC_KEYS = ("draft_n", "draft_accepted", "acceptance_pct", "spec_steps", "spec_tok_per_step", "mtp_calls", "lookup_n", "vram_hit_rate")
+PREFILL_KEYS = ("ced_skipped_tokens", "prefill_read_mb", "decode_read_mb", "prefill_gpu_experts")
+PrefillProgress = c.CFUNCTYPE(c.c_int, c.c_int)
 ENGINE_NAME = "QALT"
 MODEL_ID = "deepseek-v4.1-flash-iq2-xs"
 GPU_MIB = 18432
@@ -797,7 +799,7 @@ class Telemetry:
                                        new_tokens=metrics["new"], completion_tokens=metrics["completion"],
                                        **{k: metrics[k] for k in ("kv_source", "restore_ms", "ttft_s", "prefill_tok_s", "decode_tok_s",
                                                                   "tool_calls", "finish_reason")},
-                                       **{k: metrics[k] for k in SPEC_KEYS if k in metrics}))
+                                       **{k: metrics[k] for k in SPEC_KEYS+PREFILL_KEYS if k in metrics}))
             self.active = None
             self.engine.update(state="error" if engine.failed else "idle", cached_tokens=engine.cached,
                                snapshot_available=engine.kv.active.policy == engine.policy)
@@ -972,6 +974,10 @@ class Engine:
         diagnostics = log.read().decode(errors="replace")
         print(diagnostics, file=sys.stderr, end="")
         self.check(self.ptr)
+        self.ced = not self.gguf and args.spark_ced and args.quant in ("IQ2_XS", "IQ2_XXS")
+        if self.ced:
+            self.lib.qalt_prefill_ced.argtypes = [c.c_void_p, c.c_void_p, c.c_int, c.c_void_p, PrefillProgress]
+            self.lib.qalt_prefill_ced.restype = c.c_int
         if self.qwen or self.spec_cfg:
             telemetry.engine["mtp_enabled"] = self.lib.qalt_draft_status(self.ptr, None, None) > 0
         if self.spec_cfg and telemetry.engine["mtp_enabled"]:
@@ -1016,6 +1022,8 @@ class Engine:
         a = self.args
         cap = a.prefill_ram_cap if self.mode == "ram-cap" else ""
         key = f"{a.preset}/{self.mode}/{cap}/{a.tc_prefill}/{a.layer_prefill}"
+        if not self.gguf and (self.ced or a.spark_encoder_cache or a.spark_fill_empty):
+            key += f"/spark-{int(self.ced)}{int(a.spark_encoder_cache)}{int(a.spark_fill_empty)}"
         if self.qwen and self.mode != "full":
             key += f"/{self.alloc.get('gpu_experts')}/{self.alloc.get('host_experts')}"
         return key
@@ -1068,7 +1076,29 @@ class Engine:
     def predict(self, token):
         self.check(self.lib.decoder_eval(self.ptr, c.byref(c.c_int(token)), 1, self.logits.ctypes.data) == 0)
 
+    def prefill_segment(self, buf, start, end, poll):
+        # ctypes callbacks must never let a Python exception escape to C.
+        errors = []
+        @PrefillProgress
+        def progress(done):
+            try:
+                if self.telemetry.active:
+                    self.telemetry.active["prefilled_tokens"] = start + done
+                poll()
+                return 0
+            except BaseException as exc:
+                errors.append(exc)
+                return 1
+
+        rc = self.lib.qalt_prefill_ced(self.ptr, c.byref(buf, 4*start), end-start,
+                                       self.logits.ctypes.data, progress)
+        if errors:
+            raise errors[0]
+        self.check(rc >= 0)
+        self.ced_skipped += rc
+
     def prefill(self, ids, poll, manual=False):
+        self.ced_skipped = 0
         if not manual:
             self.kv.select(ids)
             if self.kv.full_hit:
@@ -1096,7 +1126,19 @@ class Engine:
             except (OSError, ValueError, MemoryError) as exc:
                 print("Auto-snapshot skipped:", repr(exc), file=sys.stderr)
 
-        if self.args.layer_prefill:
+        if self.ced and self.args.tc_prefill and not self.telemetry.engine.get("mtp_enabled"):
+            # Separate the system snapshot from the main prompt. Each segment
+            # rebuilds its decoder tail before any KV or logits can be exported.
+            if cut and cut < len(ids):
+                self.prefill_segment(buf, start, cut, poll)
+                persist()
+                start_main = cut
+            else:
+                start_main = start
+            self.prefill_segment(buf, start_main, len(ids), poll)
+            if cut == len(ids):
+                persist()
+        elif self.args.layer_prefill:
             # Poll for disconnects at native checkpoint boundaries.
             interval = 2048 if self.args.tc_prefill else 1024
             at = start
@@ -1143,6 +1185,7 @@ class Engine:
         try:
             poll()
             cached = self.prefill(ids, poll)
+            after_prefill = self.stats() if not self.gguf else None
             if on_prefix:
                 on_prefix(len(ids), cached)
             decode = codecs.getincrementaldecoder("utf8")("replace")
@@ -1199,7 +1242,13 @@ class Engine:
         if spec:
             metrics.update(spec.metrics())
         gpu, ram, ng, nh, io, kv, tokens = self.stats()
+        if after_prefill is not None:
+            metrics.update(ced_skipped_tokens=self.ced_skipped,
+                           prefill_read_mb=round((after_prefill[4]-before[4])/1e6, 3),
+                           decode_read_mb=round((io-after_prefill[4])/1e6, 3),
+                           prefill_gpu_experts=after_prefill[2])
         with self.telemetry.lock:
+            self.telemetry.engine.update(gpu_experts=ng, host_experts=nh)
             self.telemetry.engine["ssd_mb_tok"] = round((io-before[4])/1e6/max(1,tokens-before[6]),6)
             if self.gguf:
                 self.telemetry.engine.update(gpu_cache_mib=round(gpu/MIB), ram_actual_mib=round(ram/MIB),
@@ -1538,6 +1587,8 @@ class DecoderSession:
             extra["timings"] = {k:metrics[k] for k in ("ttft_s","prefill_tok_s","decode_tok_s","cached","new")}
         if "spec_steps" in metrics:
             extra["timings"] = {k: metrics[k] for k in (*SPEC_KEYS, "ttft_s", "prefill_tok_s", "decode_tok_s")}
+        if "prefill_read_mb" in metrics:
+            extra.setdefault("timings", {}).update({k: metrics[k] for k in (*PREFILL_KEYS, "ttft_s", "prefill_tok_s", "decode_tok_s")})
         if adapter:
             self.publish()
             message = adapter.finish(finish, out.stop_sequence, usage["completion_tokens"], **extra)
@@ -1811,6 +1862,12 @@ def options(argv=None, config=None):
     text.tensor_args(p)
     p.set_defaults(tc_prefill=None)
     p.add_argument("--prefill-zero-ssd", action="store_true")
+    p.add_argument("--spark-ced", action="store_true", help="skip early decoder rows during target-only tensor prefill")
+    p.add_argument("--spark-encoder-cache", action="store_true", help="favor layers 0..20 in the unified expert pool")
+    p.add_argument("--spark-fill-empty", action="store_true", help="admit cold prefill experts into unused GPU slots")
+    p.add_argument("--spark-index", action="store_true", help="size prefill index tiles by live context")
+    p.add_argument("--spark-index-tile", action="store_true", help="reuse index keys across prefill queries")
+    p.add_argument("--spark-read-ahead", action="store_true", help="stage the next chunk's Engram rows during CED prefill")
     p.add_argument("--auto-snapshot", action=argparse.BooleanOptionalAction, default=False)
     p.add_argument("--snapshot-namespace", default=os.getenv("QALT_SNAPSHOT_NAMESPACE"), help="isolated subdirectory for test servers")
     p.add_argument("--exit-on-stdin-eof", action="store_true", help="for managed subprocesses")
@@ -1859,6 +1916,14 @@ def options(argv=None, config=None):
     if a.prefill_zero_ssd and (not a.layer_prefill or a.preset == "exact"):
         p.error("--prefill-zero-ssd requires dynamic layer prefill")
     env = dict(TC_ROOMY="1", TC_RAM_MIB=str(40960 if a.tc_prefill else HOST_MIB), TC_LFU="1", TC_PREFILL="8")
+    for flag in ("spark_encoder_cache", "spark_fill_empty", "spark_index", "spark_index_tile", "spark_read_ahead"):
+        if getattr(a, flag):
+            env["TC_" + flag.upper()] = "1"
+    # Engine.__init__ clears inherited TC_* variables. Forward only explicitly
+    # supported diagnostics and A/B controls to the spawned DeepSeek worker.
+    for key in ("TC_PREFILL_PROFILE", "TC_FUSED_PREFILL", "TC_FUSED_PREFILL_MAX", "TC_PREFILL_THRESHOLD", "TC_SPIN_SYNC"):
+        if key in os.environ:
+            env[key] = os.environ[key]
     if a.layer_prefill:
         env["TC_LAYER_PREFILL"] = "16"
     if a.prewarm_ram:

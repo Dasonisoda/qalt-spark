@@ -1,0 +1,90 @@
+"""CPU regression tests for the DeepSeek prefill path. No server or model needed."""
+import ctypes as c
+import sys
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+import server
+
+
+class Prefill(unittest.TestCase):
+    def setUp(self):
+        e = self.engine = server.Engine.__new__(server.Engine)
+        e.ptr = None
+        e.gguf = e.qwen = False
+        e.ced = True
+        e.mode = "full"
+        e.args = SimpleNamespace(layer_prefill=True, tc_prefill=True, auto_snapshot=True,
+                                 preset="fast", spark_encoder_cache=False, spark_fill_empty=False)
+        e.logits = Mock()
+        e.lib = Mock()
+        e.lib.decoder_prepare_prefix.return_value = 0
+        e.lib.decoder_prefill.return_value = 0
+        e.kv = Mock()
+        e.kv.full_hit = False
+        e.kv.disk.match.return_value = None
+        e.telemetry = SimpleNamespace(engine={"mtp_enabled": False}, prefix=Mock(),
+                                      active={"source": "api"}, lock=server.threading.Lock())
+        self.calls = []
+
+        def run(ptr, buf, n, logits, progress):
+            self.calls.append((c.cast(buf, c.POINTER(c.c_int))[0], n))
+            if progress(n):
+                return -2
+            return n // 2
+
+        e.lib.qalt_prefill_ced.side_effect = run
+
+    def test_snapshot_boundary(self):
+        e = self.engine
+        ids = [1]*6200 + [128803] + [2]*9500
+        self.assertEqual(e.prefill(ids, lambda: None), 0)
+        self.assertEqual(self.calls, [(1, 6200), (128803, 9501)])
+        self.assertEqual(e.ced_skipped, 3100 + 4750)
+        self.assertEqual(len(e.kv.save.call_args.args[0]), 6200)
+        self.assertEqual(e.telemetry.active["prefilled_tokens"], len(ids))
+        self.assertEqual(e.kv.active.commit.call_count, 1)
+
+    def test_cached_and_full_hit(self):
+        e = self.engine
+        e.lib.decoder_prepare_prefix.return_value = 4096
+        ids = [1]*4096 + [7]*7000
+        self.assertEqual(e.prefill(ids, lambda: None), 4096)
+        self.assertEqual(self.calls, [(7, 7000)])
+        e.kv.full_hit = True
+        self.assertEqual(e.prefill(ids, lambda: None), len(ids))
+        self.assertEqual(e.ced_skipped, 0)
+        self.assertEqual(len(self.calls), 1)
+
+    def test_cancel_cannot_publish(self):
+        e = self.engine
+        with self.assertRaises(ConnectionAbortedError):
+            e.prefill([3]*6500, Mock(side_effect=ConnectionAbortedError))
+        e.kv.save.assert_not_called()
+        e.kv.active.commit.assert_not_called()
+
+    def test_baseline_and_draft_keep_chunked_path(self):
+        e = self.engine
+        for e.ced, draft in [(False, False), (True, True)]:
+            e.telemetry.engine["mtp_enabled"] = draft
+            e.lib.decoder_prefill.reset_mock()
+            e.prefill([1]*4608, lambda: None)
+            self.assertEqual([x.args[2] for x in e.lib.decoder_prefill.call_args_list], [2048, 2048, 512])
+            self.assertFalse(self.calls)
+
+    def test_snapshot_policy(self):
+        e = self.engine
+        e.ced = False
+        self.assertEqual(e.policy, 'fast/full//True/True')
+        e.ced = True
+        self.assertNotEqual(e.policy, 'fast/full//True/True')
+        previous = e.policy
+        e.args.spark_encoder_cache = True
+        self.assertNotEqual(e.policy, previous)
+
+
+if __name__ == "__main__":
+    unittest.main()
