@@ -9,34 +9,24 @@
 !/ENGINEERING_LOG.md
 !/.gitattributes
 !/requirements.txt
-!/setup.ps1
 !/.github/
 !/.github/ISSUE_TEMPLATE/
 !/.github/ISSUE_TEMPLATE/*.md
-!/build.cmd
-!/build_linux.sh
 !/build_spark.sh
-!/qalt.cmd
-!/qalt-*.cmd
 !/qalt-spark.sh
 !/qalt-start.sh
-!/qalt-tray.vbs
 !/qalt.example.json
 !/qalt.spark.example.json
 !/pack_iq2.py
-!/attach_mtp.py
 !/rebuild.py
 
 !/docs/
 !/docs/*.md
 !/src/
 !/src/*.py
-!/src/*.cmd
-!/src/*.rs
 !/src/*.cu
 !/src/*.cuh
 !/src/*.cpp
-!/src/qalt_host.rc
 !/src/*.h
 !/src/*.hpp
 !/src/chat.html
@@ -48,19 +38,9 @@
 !/tests/*.cu
 !/tests/*.cuh
 !/tests/*.cpp
-!/tests/*.cmd
-!/tests/*.mjs
-!/eagle/
-!/eagle/*.py
-!/eagle/*.cu
-!/eagle/build.cmd
-!/eagle/README.md
-!/eagle/requirements.txt
 
 # Keep these exclusions in force even if the allowlist grows.
 qalt.json
-/Start-Local-QALT-Hermes-TUI.ps1
-/5090v24*.cmd
 models/
 downloads/
 bin/
@@ -97,4 +77,3 @@ __pycache__/
 *.safetensors
 *.pt
 *.ico
-/eagle/*.json

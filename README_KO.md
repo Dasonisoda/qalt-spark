@@ -31,7 +31,7 @@ PyTorch 없이 **DGX Spark 한 대(128 GB 통합 메모리, 단일 NVMe)**에서
 - **단일 바이너리(`libv5090_core.so`)로 세 아키텍처 지원**: `deepseek41` (`DeepSeek-V4.1-Flash-1214`, DGX Spark 실기 검증·최적화 완료), `generic_gguf` (Llama·Qwen2/3/3.5/4, DGX Spark 스모크 테스트 완료), `qwen_moe` (`Qwen3.8-Flash-Next`, Linux 통합 메모리·ARM64 NEON 포팅 및 빌드 포함 / DGX Spark 실모델 벤치마크는 미실시).
 - **최소 런타임 의존성**: Python 3.10+ 환경에서 `numpy`, `regex`, `jinja2` 3개 패키지만 사용합니다(PyTorch 불필요).
 
-> 기존 Windows x64 스크립트(`setup.ps1`, `build.cmd`, `qalt*.cmd`)는 그대로 유지됩니다. Windows 사용법 및 RTX 5090 벤치마크는 원본 [`kea9997/QALT`](https://github.com/kea9997/QALT)를 참고하세요.
+> Windows x64 빌드, 트레이 UI 및 RTX 5090 벤치마크는 원본 저장소 [`kea9997/QALT`](https://github.com/kea9997/QALT)를 참고하세요.
 
 ## DGX Spark 실측 성능
 

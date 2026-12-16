@@ -1,6 +1,5 @@
 #!/usr/bin/env bash
-# Linux CLI launcher for QALT on NVIDIA DGX Spark (GB10 unified memory).
-# Replaces qalt.cmd / qalt-server.cmd on Linux. Windows batch files are untouched.
+# Linux CLI launcher for QALT-Spark on NVIDIA DGX Spark (GB10 unified memory).
 set -euo pipefail
 
 root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)

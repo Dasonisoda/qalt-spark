@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 # Build bin/libv5090_core.so on NVIDIA DGX Spark (GB10, sm_121a).
-# Linux/aarch64 only. On Windows use build.cmd instead.
+# Linux/aarch64 only.
 set -euo pipefail
 
 if [[ $(uname -s) != Linux ]]; then
-    echo "Requires Linux (DGX Spark). On Windows run build.cmd." >&2
+    echo "Requires Linux (NVIDIA DGX Spark)." >&2
     exit 1
 fi
 

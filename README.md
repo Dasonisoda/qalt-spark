@@ -31,7 +31,7 @@ Upstream [QALT](https://github.com/kea9997/QALT) is a Windows x64 3-tier CUDA Mo
 - **Three Architectures in One Binary (`libv5090_core.so`)**: `deepseek41` (`DeepSeek-V4.1-Flash-1214`, fully verified and tuned on DGX Spark), `generic_gguf` (Llama, Qwen2/3/3.5/4, smoke-tested on DGX Spark), and `qwen_moe` (`Qwen3.8-Flash-Next`, compiled & ported to Linux unified memory / ARM64 NEON; not yet end-to-end benchmarked on DGX Spark).
 - **Minimal Runtime Dependencies**: Python 3.10+ with only `numpy`, `regex`, and `jinja2` (no PyTorch).
 
-> Upstream Windows x64 scripts (`setup.ps1`, `build.cmd`, `qalt*.cmd`) are preserved; for Windows usage and RTX 5090 benchmarks, see [`kea9997/QALT`](https://github.com/kea9997/QALT).
+> For Windows x64 builds, tray UI, and RTX 5090 benchmarks, see upstream [`kea9997/QALT`](https://github.com/kea9997/QALT).
 
 ## Benchmarks on DGX Spark
 
