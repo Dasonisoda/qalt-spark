@@ -1,7 +1,7 @@
 // Standalone CUDA bitwise parity & CUDA-event microbenchmark for DeepSeek 1214
 // decoder attention (original 4-kernel decodeAttention vs TC_SPARK_ATTN=1).
 //
-// Build on GX10 / GB10:
+// Build on DGX Spark (GB10):
 //   nvcc -std=c++17 -O3 -arch=sm_121a -Isrc tests/decode_attention.cu -o /tmp/decode_attention
 // Run parity + microbenchmark:
 //   /tmp/decode_attention

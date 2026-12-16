@@ -1,7 +1,7 @@
 // Standalone synthetic CUDA parity & microbenchmark test for prefill indexer
 // adaptive tiling (TC_SPARK_INDEX=1) and tiled key-reuse scoring (TC_SPARK_INDEX_TILE=1).
 //
-// Build on GX10 / GB10 (or any CUDA GPU with appropriate -arch):
+// Build on DGX Spark / GB10 (or any CUDA GPU with appropriate -arch):
 //   nvcc -std=c++17 -O3 -arch=sm_121a -Isrc tests/prefill_index.cu -lcublas -o /tmp/prefill_index
 // Run parity suite:
 //   /tmp/prefill_index

@@ -1,40 +1,36 @@
-# GX10에서 DeepSeek 1214 디코드 검증
+# DGX Spark에서 DeepSeek 1214 디코드 검증
 
 2026-12-16. GB10 한 대, CUDA 13.0, `sm_121a`, 단일 NVMe, DeepSeek-V4.1-Flash-1214 IQ2_XXS-Engram-Q3_K. 기본 측정은 1M 컨텍스트 할당, `fast` 라우팅, `full` 프리필, GPU 풀 100,352MiB, 별도 호스트 풀 0MiB다.
 
 ## 실행
 
-최초 설치 때 모델을 패킹하고 `qalt.json`을 설정한 다음 `./build_spark.sh`로 빌드한다. 설정 예시는 [qalt.spark.example.json](../qalt.spark.example.json)에 있다. 빌드한 GX10에서는 아래 한 줄로 시작한다.
+최초 설치 때 모델을 패킹하고 `qalt.json`을 설정한 다음 `./build_spark.sh`로 빌드한다. 설정 예시는 [qalt.spark.example.json](../qalt.spark.example.json)에 있다. 빌드한 DGX Spark에서는 저장소 루트에서 아래 명령으로 시작한다.
 
 ```bash
-~/work2/qalt-spark/qalt-start.sh
+./qalt-start.sh             # 백그라운드 실행
+./qalt-start.sh status      # 현재 상태 확인
+./qalt-start.sh --dry-run   # 서버 실행 옵션 확인
+./qalt-start.sh stop        # 모델 언로드 후 안전 종료
 ```
 
-Mac에서 SSH 별칭이 `gx10`이면 `ssh gx10 '~/work2/qalt-spark/qalt-start.sh'`로 실행할 수 있다. `gx10-llm.sh`에 연결한 Mac에서는 `gx10-coder` 폴더에서 다음 명령을 쓴다.
+원격 SSH에서도 같은 명령을 반복 호출할 수 있으며, 이미 실행 중인 서버는 재시작하지 않는다.
 
-```bash
-./llm/qalt-start.sh             # 실행
-./llm/qalt-start.sh status      # 현재 상태
-./llm/qalt-start.sh -- --dry-run  # 서버 실행 옵션 확인
-```
-
-[실행 스크립트](../qalt-start.sh)는 서버를 백그라운드로 시작하고 준비 상태를 확인한다. 이미 실행 중인 서버는 재시작하지 않는다. `standby`에서는 첫 요청에 모델이 다시 로드된다. 다른 GPU 서비스는 자동으로 종료하지 않는다.
+[실행 스크립트](../qalt-start.sh)는 서버를 백그라운드로 시작하고 준비 상태를 확인한다. `standby`에서는 첫 요청에 모델이 다시 로드된다. 다른 GPU 서비스는 자동으로 종료하지 않는다.
 
 스크립트는 `server-fast`로 프리필·디코드 최적화를 켜고 1214 IQ2_XXS, `fast`, 1,048,576토큰, 자동 로드, 20분 유휴 해제, 스냅샷 이름 `spark-decode-v1`을 지정한다. GPU·RAM 예산과 Prompt Lookup 설정은 `qalt.json`에서 읽는다. 새 프로세스의 로그와 PID는 저장소 아래 `logs/qalt-ds1214.log`와 `logs/qalt-ds1214.pid`에 기록한다. `server-fast`는 [INT8 텐서 코어를 쓰는 프리필 2차 최적화](SPARK_PREFILL.md#2차-최적화-int8-텐서-코어)도 켠다. 이 문서의 디코드 수치는 그 전 빌드에서 쟀고 디코드 커널은 그대로다.
 
-기존 GX10처럼 `0.0.0.0:8089`에 인증 없이 연결을 받으므로 신뢰하는 네트워크에서만 사용한다. 로컬 연결만 허용하려면 `./qalt-spark.sh server-fast --host 127.0.0.1 --port 8089 --snapshot-namespace spark-decode-v1`로 시작한다. 디코드 최적화 없이 [프리필 최적화](SPARK_PREFILL.md)만 쓰려면 `server-fast` 대신 `server-prefill`로 시작한다.
+기본 스크립트는 `0.0.0.0:8089`에 인증 없이 연결을 받으므로 신뢰하는 네트워크에서만 사용한다. 로컬 연결만 허용하려면 `./qalt-spark.sh server-fast --host 127.0.0.1 --port 8089 --snapshot-namespace spark-decode-v1`로 시작한다. 디코드 최적화 없이 [프리필 최적화](SPARK_PREFILL.md)만 쓰려면 `server-fast` 대신 `server-prefill`로 시작한다.
 
 ### 종료
 
-모델을 먼저 내린 다음 서버를 끝낸다. 요청을 처리하는 중이면 첫 명령이 실패하고 서버는 그대로 남는다.
+`./qalt-start.sh stop`을 실행하거나, 아래와 같이 모델을 먼저 내린 다음 서버를 끝낸다. 요청을 처리하는 중이면 언로드 요청이 실패하고 서버는 그대로 남는다.
 
 ```bash
-cd ~/work2/qalt-spark
 curl -sf -X POST http://127.0.0.1:8089/api/model/unload && kill "$(cat logs/qalt-ds1214.pid)"
 ```
 
 - `qalt-start.sh`로 시작한 서버는 SIGINT를 무시한다. 작업 제어가 없는 셸은 `&`로 띄운 프로세스가 SIGINT를 무시하게 만들기 때문이다. `kill -INT`로는 끝나지 않는다.
-- 모델이 올라온 상태에서 SIGTERM만 보내면 서버는 끝나도 GPU 워커가 약 108GB를 쥔 채 남는다. GX10에서 확인했다. 이미 그렇게 됐다면 남은 `src/server.py` 프로세스에 SIGTERM을 한 번 더 보낸다.
+- 모델이 올라온 상태에서 SIGTERM만 보내면 서버는 끝나도 GPU 워커가 약 108GB를 쥔 채 남는다(DGX Spark에서 확인). 이미 그렇게 됐다면 남은 `src/server.py` 프로세스에 SIGTERM을 한 번 더 보낸다.
 - 메모리는 종료하고 1~2초 뒤에 돌아온다. 그 전에 다시 시작하면 `insufficient free VRAM for attention and cache`로 실패한다.
 
 ## 전체 모델에서 측정한 결과
@@ -83,9 +79,9 @@ WikiText-2의 별도 01 스트림에서 20,480토큰을 프리필한 뒤 다음 
 
 프리필 최적화 전인 `7886bce` 백업에서는 PPL 5.599046, 13문항 중 10개 정답이었다. 이 백업과 `bd60f31`은 최고 확률 토큰이 3,072개 위치 중 37개에서 달랐다. 두 버전은 전문가 배치가 다르며 `fast` 모드는 캐시에 따라 활성 전문가를 선택한다. 단일 표본의 작은 PPL 차이로 품질 향상을 판단할 수 없다.
 
-## 운영 기록
+## 적용 확인
 
-GX10의 기존 수신 주소와 포트를 유지해 `./qalt-spark.sh server-fast --host 0.0.0.0 --port 8089 --snapshot-namespace spark-decode-v1`로 실행했다. 모델 파일과 `qalt.json`은 그대로다. 이후 같은 명령으로 [프리필 2차 최적화 빌드](SPARK_PREFILL.md#8089-포트에-적용-후-확인한-동작)로 바꿨다.
+DGX Spark에서 `./qalt-spark.sh server-fast --host 0.0.0.0 --port 8089 --snapshot-namespace spark-decode-v1` 경로(및 `qalt-start.sh`)로 기동해 동작을 확인했다. 이후 같은 실행 경로에 [프리필 2차 최적화](SPARK_PREFILL.md#8089-포트에-적용-후-확인한-동작)를 통합했다.
 
 ## 재현
 
@@ -95,7 +91,7 @@ GX10의 기존 수신 주소와 포트를 유지해 `./qalt-spark.sh server-fast
 export QALT_UNIFIED_MEM=1 OPENBLAS_NUM_THREADS=1
 export PATH="/usr/local/cuda/bin:$PATH"
 export LD_LIBRARY_PATH="/usr/local/cuda/lib64:$PWD/bin:${LD_LIBRARY_PATH:-}"
-CORPUS="$HOME/llm/infernix-gb10/eval/corpora/perplexity-1m"
+CORPUS="/path/to/perplexity-1m"
 FLAGS=(--spark-router --spark-q5 --spark-compact-index --spark-attn)
 mkdir -p runs
 .venv/bin/python tests/decode_eval.py "$CORPUS" --output runs/base.json

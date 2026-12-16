@@ -74,6 +74,7 @@ cache/
 cuda-cache/
 kv_snapshots/
 .venv/
+.omx/
 __pycache__/
 .env
 .env.*
