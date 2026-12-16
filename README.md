@@ -35,17 +35,33 @@ Upstream [QALT](https://github.com/kea9997/QALT) is a Windows x64 3-tier CUDA Mo
 
 ## Benchmarks on DGX Spark
 
-Measured on a single **NVIDIA DGX Spark** (GB10, `sm_121a`, 128 GB unified memory / 121.6 GiB Linux usable, CUDA 13.0, single NVMe) with `DeepSeek-V4.1-Flash-1214` (`IQ2_XXS-Engram-Q3_K`, `1M` context allocated, `preset=fast`, `gpu_mib=100352`, `ram_mib=0`, Prompt Lookup ON):
+Measured on a single **NVIDIA DGX Spark** (GB10, `sm_121a`, 128 GB unified memory / 121.6 GiB Linux usable, CUDA 13.0, single NVMe) with `DeepSeek-V4.1-Flash-1214` (`IQ2_XXS-Engram-Q3_K`, `1M` context allocated, `preset=fast`, `gpu_mib=100352`, `ram_mib=0`, Prompt Lookup ON, `server-fast`):
 
-| Metric | Baseline (initial port) | Phase 1 (`server-prefill` / `server-fast`) | Phase 2 (INT8 Tensor Core, current default) |
-|---|---:|---:|---:|
-| **6.5K Prefill TTFT** (cold after load) | 41.85 s (`156.9 tok/s`) | 23.01 s (`285.4 tok/s`) | **15.59 s (`421 tok/s`)** |
-| **12.6K Prefill TTFT** | 73.99 s (`171.1 tok/s`) | 25.93 s (`488.2 tok/s`) | **12.13 s (`1,044 tok/s`)** |
-| **32.4K Prefill TTFT** | — | 52.14 s (`621.5 tok/s`) | **23.17 s (`1,398 tok/s`)** |
-| **152K Prefill TTFT** | — | 234.98 s (`646.7 tok/s`) | **104.57 s (`1,453 tok/s`)** |
-| **Warm KV Reuse Follow-up** | 0.78 s | 0.33 s | **0.23–0.28 s** |
-| **20K Context Decode** | 18.38–19.33 tok/s | **19.67–20.71 tok/s** (+7.0–7.5%) | **19.67–20.71 tok/s** |
-| **Python Code Generation (506 tok)** | 19.10 tok/s | **19.96 tok/s** | **19.96 tok/s** |
+### Prefill Scaling (`cached = 0`, 12-digit needle recall)
+
+| Input Length (`cached = 0`) | TTFT | Prefill Throughput | CED Skipped Tokens | 12-Digit Recall |
+|---|---:|---:|---:|:---:|
+| **4K** (`4,157 tok`) | 7.07 s | **587.8 tok/s** | 0 | PASS |
+| **8K** (`8,305 tok`) | 9.55 s | **869.9 tok/s** | 4,096 | PASS |
+| **16K** (`16,448 tok`) | 15.17 s | **1,084.1 tok/s** | 12,288 | PASS |
+| **32K** (`32,853 tok`) | 26.87 s | **1,222.6 tok/s** | 28,672 | PASS |
+| **64K** (`65,474 tok`) | 50.15 s | **1,305.6 tok/s** | 61,440 | PASS |
+| **128K** (`130,873 tok`) | 98.50 s | **1,328.6 tok/s** | 126,976 | PASS |
+| **128K KV Cache Reuse** (`+20 new tok`) | **0.81 s** | — | — | PASS |
+
+*(In isolated single-process runs without background load, 152K prefill reached **1,453 tok/s** / 104.57 s vs. ~160 tok/s / ~16 min on the initial port; see [docs/SPARK_PREFILL.md](docs/SPARK_PREFILL.md).)*
+
+### Decode Throughput (warmed server, ~11,930 / 15,360 experts resident)
+
+| Workload | Output | Decode Throughput | TTFT | VRAM Hit Rate | Notes |
+|---|---:|---:|---:|---:|---|
+| **Korean Technical Prose** (`t=0.0`) | 512 tok | **20.87 tok/s** | 0.72 s | **99.83%** | |
+| **Python Code Generation** (`t=0.0`) | 512 tok | **20.96 tok/s** | 0.63 s | **99.54%** | Prompt Lookup 45.2% |
+| **Math Reasoning** (`t=0.0`) | 512 tok | **20.86 tok/s** | 0.97 s | **99.53%** | Prompt Lookup 43.6% |
+| **Korean Sampling** (`t=0.4`) | 512 tok | **20.80 tok/s** | 0.53 s | **99.83%** | Guarded partial top-p |
+| **128K-Context Decode** (`130,935` ctx) | 384 tok | **19.48 tok/s** | 1.17 s | **99.85%** | 128K needle recall PASS |
+| **Anthropic `/v1/messages` Parallel Tools** | 132 tok | **27.8–30.5 tok/s** | 1.43–1.61 s | **99.1–99.7%** | 4 parallel tool calls (`2.05 tok/step`) |
+| **Idle Standby** | — | — | — | **0 MiB** | Auto-unloads after 20 min idle |
 
 Full methodology, perplexity parity checks, ablation tables, and flags:
 - [Prefill Report (`docs/SPARK_PREFILL.md`)](docs/SPARK_PREFILL.md)
