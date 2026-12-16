@@ -17,9 +17,12 @@ namespace tc {
 // One submitting thread owns pending[] and the stripe queue. Workers only
 // consume submitted requests and publish completions. Finish all submitted
 // reads before the caller's pinned buffers can be released.
-template<int lanes>
+// Depth is the stripe queue depth and the POSIX worker limit. Small random
+// reads need far more workers than 4 MiB stripes to keep an NVMe drive busy.
+template<int lanes,int Depth=3>
 struct OverlappedFile {
-    static constexpr int depth=3;
+    static constexpr int depth=Depth;
+    int workerCount=depth; // set before open()
     uint64_t requestedBytes=0;
     bool pending[lanes]{};
 #ifdef _WIN32
@@ -114,7 +117,8 @@ struct OverlappedFile {
         }
         file=fd;
         fileBytes=bytes;
-        for(auto& w:workers)w=std::thread([this]{run();});
+        require(workerCount>=1&&workerCount<=depth,"invalid I/O worker count");
+        for(int i=0;i<workerCount;i++)workers[i]=std::thread([this]{run();});
     }
     Result readAt(const Read& r)const{
         Result result{};

@@ -4,7 +4,7 @@ namespace tc {
 // All addresses depend only on token history. Submit both layers before
 // layer 0. An unbuffered request can straddle two physical pages.
 struct EngramReads {
-    static constexpr int columns=24, lanes=2*B*columns;
+    static constexpr int columns=24, lanes=2*B*columns, maxWorkers=64;
     static constexpr size_t row=144; // in-memory pitch
     uint64_t start=0,rowsCount=0;
     unsigned width=0;
@@ -22,10 +22,15 @@ struct EngramReads {
         require(kind==11||kind==20,"unsupported Engram type");
         width=kind==11?110:144;
         require(start&&start<size&&rowsCount&&rowsCount<=(size-start)/width,"bad Engram extent");
+        // Three 4 KiB reads in flight leave the drive at 30K IOPS. GB10 reaches
+        // 200K with 64, so the rows stop limiting a prefill chunk.
+        auto workers=qalt_os::env_str("TC_SPARK_ENGRAM_IO");
+        require(workers.size()<4&&workers.find_first_not_of("0123456789")==std::string::npos,"invalid Engram I/O depth");
+        file.workerCount=workers.empty()?3:std::stoi(workers);
         file.open(path.c_str(),size);
     }
     Arena slab{lanes*8192+4096,true},stage{lanes*row,true};
-    OverlappedFile<lanes> file; // drains before the pinned slabs are freed
+    OverlappedFile<lanes,maxWorkers> file; // drains before the pinned slabs are freed
     struct Entry {uint64_t offset=0;Byte data[row];};
     Arena rows{65536*sizeof(Entry),true};
     Entry* cache=(Entry*)rows.ptr;

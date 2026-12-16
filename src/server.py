@@ -32,6 +32,9 @@ from kv_cache import MAX_QWEN_BODY, MAX_BODY, HostBuffer, KVSlotManager, Snapsho
 
 IS_WINDOWS = sys.platform == "win32" or os.name == "nt"
 CORE_LIB_NAME = "v5090_core.dll" if IS_WINDOWS else "libv5090_core.so"
+# Worker switches that change how the DeepSeek tensor prefill rounds.
+PREFILL_ROUNDING = ("TC_SPARK_INT8_EXPERTS", "TC_SPARK_ATTN_TILE", "TC_FUSED_PREFILL", "TC_FUSED_PREFILL_MAX",
+                    "TC_PREFILL_THRESHOLD")
 
 
 def core_lib_path():
@@ -1024,6 +1027,9 @@ class Engine:
         key = f"{a.preset}/{self.mode}/{cap}/{a.tc_prefill}/{a.layer_prefill}"
         if not self.gguf and (self.ced or a.spark_encoder_cache or a.spark_fill_empty):
             key += f"/spark-{int(self.ced)}{int(a.spark_encoder_cache)}{int(a.spark_fill_empty)}"
+        if not self.gguf and a.tc_prefill:
+            # Never extend a snapshot with differently rounded states.
+            key += "".join(f"/{k}={os.environ[k]}" for k in PREFILL_ROUNDING if k in os.environ)
         if self.qwen and self.mode != "full":
             key += f"/{self.alloc.get('gpu_experts')}/{self.alloc.get('host_experts')}"
         return key
@@ -1867,6 +1873,11 @@ def options(argv=None, config=None):
     p.add_argument("--spark-fill-empty", action="store_true", help="admit cold prefill experts into unused GPU slots")
     p.add_argument("--spark-index", action="store_true", help="size prefill index tiles by live context")
     p.add_argument("--spark-index-tile", action="store_true", help="reuse index keys across prefill queries")
+    p.add_argument("--spark-int8-index", action=argparse.BooleanOptionalAction, default=False, help="score prefill index keys on INT8 tensor cores, exact")
+    p.add_argument("--spark-int8-experts", action=argparse.BooleanOptionalAction, default=False, help="run prefill experts from packed weights on INT8 tensor cores")
+    p.add_argument("--spark-fused-norm", action=argparse.BooleanOptionalAction, default=False, help="fuse prefill mix, norm and rotation passes, edit residuals in place")
+    p.add_argument("--spark-attn-tile", type=int, metavar="N", help="prefill attention tokens per tile, 1..128 (engine default 128)")
+    p.add_argument("--spark-engram-io", type=int, metavar="N", help="concurrent Engram reads, 1..64 (engine default 3)")
     p.add_argument("--spark-read-ahead", action="store_true", help="stage the next chunk's Engram rows during CED prefill")
     p.add_argument("--spark-router", action="store_true", help="pack F32 routers when exactly representable in BF16")
     p.add_argument("--spark-q5", action="store_true", help="use specialized Q5_K projections")
@@ -1921,9 +1932,20 @@ def options(argv=None, config=None):
         p.error("--prefill-zero-ssd requires dynamic layer prefill")
     env = dict(TC_ROOMY="1", TC_RAM_MIB=str(40960 if a.tc_prefill else HOST_MIB), TC_LFU="1", TC_PREFILL="8")
     for flag in ("spark_encoder_cache", "spark_fill_empty", "spark_index", "spark_index_tile", "spark_read_ahead",
-                 "spark_router", "spark_q5", "spark_compact_index", "spark_attn"):
+                 "spark_router", "spark_q5", "spark_compact_index", "spark_attn",
+                 "spark_int8_index", "spark_int8_experts", "spark_fused_norm"):
         if getattr(a, flag):
             env["TC_" + flag.upper()] = "1"
+    for flag, limit in (("spark_attn_tile", 128), ("spark_engram_io", 64)):
+        value = getattr(a, flag)
+        if value is None:
+            continue
+        if not 1 <= value <= limit:
+            p.error(f"--{flag.replace('_', '-')} must be 1..{limit}")
+        env["TC_" + flag.upper()] = str(value)
+    if not a.tc_prefill and (a.spark_int8_index or a.spark_int8_experts or a.spark_fused_norm or a.spark_attn_tile):
+        print("warning: --spark-int8-index, --spark-int8-experts, --spark-fused-norm and --spark-attn-tile "
+              "have no effect without --tc-prefill", file=sys.stderr, flush=True)
     # Engine.__init__ clears inherited TC_* variables. Forward only explicitly
     # supported diagnostics and A/B controls to the spawned DeepSeek worker.
     for key in ("TC_PREFILL_PROFILE", "TC_FUSED_PREFILL", "TC_FUSED_PREFILL_MAX", "TC_PREFILL_THRESHOLD", "TC_SPIN_SYNC"):

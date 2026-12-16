@@ -317,10 +317,13 @@ struct LayerPrefill {
                 job.map=tc->append(job.tiles.data(),job.size());
             tc->publish();
         }
+        const bool int8=tc&&tc->beginExperts(t.index.expert[l][0].type,t.index.expert[l][2].type,n);
+        // The caller flushes before it publishes a fence for the weights.
         auto execute=[&](Job& job,Byte* ptr){
             if(job.map){
                 const Byte* p[3];
                 for(int a=0;a<3;a++)p[a]=ptr+layer.offset[a];
+                if(int8)return tc->queueExpert(p,job.map,job.size(),w);
                 tc->expert(p,t.index.expert[l][0].type,t.index.expert[l][2].type,job.map,job.size(),w);
                 return;
             }
@@ -341,6 +344,7 @@ struct LayerPrefill {
                 auto job=hot[served++];
                 execute(*job,layer.device+job->device*layer.bytes);
             }
+            if(int8)tc->flushExperts(w);
         };
         times.mark(s,PrefillTimes::Wait);
         bool direct=tc&&layer.ram&&layer.ram->pinned&&!layer.overflow&&!ram.empty();
@@ -389,6 +393,7 @@ struct LayerPrefill {
             t.ready.block(s);
             times.mark(s,PrefillTimes::Wait);
             execute(job,dst);
+            if(int8)tc->flushExperts(w);
             times.mark(s,PrefillTimes::Expert);
             if(job.device<0)consumed[slot].mark(s);
         };

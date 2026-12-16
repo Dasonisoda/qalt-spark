@@ -54,6 +54,9 @@ __global__ void unpackTC(const Byte* p,const Byte* up,T* out,int size){
     }
 }
 struct RowMap {uint16_t pos,slot;};
+}
+#include "spark_expert_i8.cuh"
+namespace tc {
 template<class T>
 __global__ void gatherTC(const float* x,T* y,int n,const RowMap* map,int stride=stridePF){
     int j=blockIdx.y;
@@ -311,6 +314,17 @@ inline IndexTilePlan planIndexTile(int pos,int n,int ratio,int l,size_t spaceByt
     }
     return {firstActive,balanced};
 }
+}
+#include "spark_index_i8.cuh"
+#include "spark_fused.cuh"
+namespace tc {
+// The fused path edits the residual in place. Only the 24-float mix crosses to the row.
+template<bool save>
+__global__ void moveMix(PrefillRow* rows,Residual* res){
+    auto a=(float*)&rows[blockIdx.x].b,b=(float*)&res[blockIdx.x].mix;
+    const int i=threadIdx.x;
+    if constexpr(save)b[i]=a[i];else a[i]=b[i];
+}
 __global__ void blocksTC(const float* scores,float* out,int stride,int pos,int outStride=CTX/BLOCK_KEYS){
     int j=blockIdx.y,b=blockIdx.x*256+threadIdx.x,first=b*BLOCK_KEYS,count=pos+j+1;
     if(first>=count)return;
@@ -361,7 +375,8 @@ struct TensorPrefill {
     static constexpr size_t spaceBytes=324*MiB;
     Arena space{spaceBytes},mapping{CHUNK*K*sizeof(RowMap)},hostMap{CHUNK*K*sizeof(RowMap),true};
     int mapped=0,threshold=1,fusedLimit=16;
-    bool sparkIndex=false,sparkIndexTile=false;
+    bool sparkIndex=false,sparkIndexTile=false,int8Index=false,int8Experts=false,fusedNorm=false;
+    int attnTile=W;
     cublasHandle_t blas{};
     cudaStream_t s;
     PrefillTimes& times;
@@ -373,6 +388,15 @@ struct TensorPrefill {
         };
         sparkIndex=envOn("TC_SPARK_INDEX");
         sparkIndexTile=envOn("TC_SPARK_INDEX_TILE");
+        int8Index=envOn("TC_SPARK_INT8_INDEX");
+        int8Experts=envOn("TC_SPARK_INT8_EXPERTS");
+        fusedNorm=envOn("TC_SPARK_FUSED_NORM");
+        auto tile=qalt_os::env_str("TC_SPARK_ATTN_TILE");
+        if(!tile.empty()){
+            require(tile.size()<4&&tile.find_first_not_of("0123456789")==std::string::npos,"invalid attention tile");
+            attnTile=std::stoi(tile);
+            require(attnTile>=1&&attnTile<=W,"invalid attention tile");
+        }
         auto val=qalt_os::env_str("TC_PREFILL_THRESHOLD");
         if(!val.empty()){
             require(val.size()<12,"invalid threshold");threshold=std::stoi(val);
@@ -492,19 +516,70 @@ struct TensorPrefill {
         else if(n<=8)fusedExpert<8>(p,gate,down,map,n,w);
         else fusedExpert<16>(p,gate,down,map,n,w);
     }
+    // INT8 batches. The quantized token table and the batch rows live behind the
+    // widest FP16 expert layout, so both paths can serve one layer.
+    static constexpr int i8Rows=2*CHUNK;
+    static constexpr size_t i8Start=176*MiB,i8Row=D+D/8+D/64;
+    static_assert(i8Start>=size_t(2)*(2*H*D+D*CHUNK)*sizeof(__half)+std::max(2*H,D)*CHUNK*sizeof(float));
+    static_assert(i8Start+(CHUNK+i8Rows)*i8Row+size_t(i8Rows)*H*sizeof(float)<=spaceBytes);
+    static_assert(D/8==D/32*sizeof(float)&&D/64==D/256*sizeof(float));
+    static I8Tokens tokensI8(Byte* p,int rows){
+        return {(int2*)p,(float*)(p+size_t(rows)*D),(float*)(p+size_t(rows)*(D+D/8))};
+    }
+    struct I8Queue {I8Batch batch; int jobs=0,rows=0,widest=0;} queues[classesI8];
+    int tableRows=0,gateType=0,downType=0;
+    bool beginExperts(int gate,int down,int n){
+        // An exception may have left jobs of another layer behind.
+        for(auto& q:queues)q.jobs=q.rows=q.widest=0;
+        tableRows=n;gateType=gate;downType=down;
+        return int8Experts&&typeI8(gate)&&typeI8(down);
+    }
+    void flushExperts(Work* w,int cls){
+        auto& q=queues[cls];
+        if(!q.jobs)return;
+        const auto table=tokensI8(space.ptr+i8Start,CHUNK),x=tokensI8(space.ptr+i8Start+CHUNK*i8Row,i8Rows);
+        const auto hidden=(float*)(space.ptr+i8Start+(CHUNK+i8Rows)*i8Row);
+        // Every expert reads the same token activations. Quantize them once per layer.
+        if(tableRows)tableI8<<<dim3(D/256,tableRows),256,0,s>>>(w->x,table,D,stridePF);
+        tableRows=0;
+        const int strips=(q.widest+capacityI8[cls]-1)/capacityI8[cls];
+        tilesI8<<<dim3(D/256,(q.widest+7)/8,q.jobs),256,0,s>>>(q.batch,table,x,D);
+        launchI8<true>(gateType,cls,q.batch,strips,q.jobs,x,hidden,w,s);
+        // The gate has consumed the D tiles. Reuse their rows for the H tiles.
+        hiddenI8<<<dim3(H/256,q.rows),256,0,s>>>(hidden,x,H);
+        launchI8<false>(downType,cls,q.batch,strips,q.jobs,x,nullptr,w,s);
+        q.jobs=q.rows=q.widest=0;
+    }
+    void flushExperts(Work* w){for(int c=0;c<classesI8;c++)flushExperts(w,c);}
+    // Experts with a similar token count share one launch. Their parts slots are disjoint.
+    void queueExpert(const Byte* const* p,const RowMap* map,int n,Work* w){
+        int cls=0;while(cls<classesI8-1&&n>capacityI8[cls])++cls;
+        auto& q=queues[cls];
+        const int rows=(n+7)/8*8;
+        if(q.jobs==I8Batch::limit||q.rows+rows>i8Rows)flushExperts(w,cls);
+        q.batch.job[q.jobs++]={{p[0],p[1],p[2]},map,n,q.rows};
+        q.rows+=rows;q.widest=std::max(q.widest,n);
+    }
     template<class Block>
     void attention(int l,const Block& b,int pos,int n,PrefillRow* t,Timeline* kv,const Banks& banks,
                    const float* freq,Work* w,const float* fn,Residual* r,Byte* eg,bool capture,bool q3=false,bool bankOnly=false){
         dim3 grid(D/256,n);
-        swapResidual<false><<<grid,256,0,s>>>(t,r,w,capture);
+        // Captures still need the row copy of the residual.
+        const bool fused=fusedNorm&&!capture;
+        constexpr int hStride=sizeof(Residual)/4;
+        static_assert(sizeof(Residual)%4==0&&sizeof(Mix)==96);
+        if(fused)moveMix<false><<<n,24,0,s>>>(t,r);
+        else swapResidual<false><<<grid,256,0,s>>>(t,r,w,capture);
         if(b.eg){
             check(cudaMemcpy2DAsync(t->eg,sizeof(Work),eg,sizeof(t->eg),sizeof(t->eg),n,cudaMemcpyHostToDevice,s));
             decodeEngram(t,n,q3,s);
             project(b.eg,t->egx,t->egkv,6144,5*D,n);
-            augment<<<dim3(4,n),256,0,s>>>(t,b.en);
+            if(fused)augmentAt<<<dim3(4,n),256,0,s>>>(t,r->h,hStride,b.en);
+            else augment<<<dim3(4,n),256,0,s>>>(t,b.en);
             times.mark(s,PrefillTimes::Embed);
         }
-        mixNorm<false><<<dim3(25,n),256,0,s>>>(t,b.af,b.as,b.ab,b.an,w);
+        if(fused)launchMixNorm<false>(t,r->h,hStride,b.af,b.as,b.ab,b.an,w,n,s);
+        else mixNorm<false><<<dim3(25,n),256,0,s>>>(t,b.af,b.as,b.ab,b.an,w);
         if(!bankOnly){
             project(b.qa,t->x,t->qr,D,1280,n,8);
             norm<<<dim3(1,n),256,0,s>>>(t->qr,b.qn,1280,stridePF);
@@ -512,7 +587,7 @@ struct TensorPrefill {
         }
         project(b.kv,t->x,t->key,D,HD,n,8);
         norm<<<dim3(1,n),256,0,s>>>(t->key,b.kn,HD,stridePF);
-        if(!bankOnly)rotate<<<dim3(64,n),512,0,s>>>(t->q,freq,pos,0,false,nullptr,nullptr,stridePF);
+        if(!bankOnly&&!fused)rotate<<<dim3(64,n),512,0,s>>>(t->q,freq,pos,0,false,nullptr,nullptr,stridePF);
         times.mark(s,PrefillTimes::Dense);
         int src=l<8?0:l<14?1:l<20?2:3,ratio=l<20?2:1;
         if(b.ck){
@@ -539,7 +614,7 @@ struct TensorPrefill {
         if(bankOnly){
             // Layer 20 is the last source of global keys. Future queries also
             // need its last local window, but no earlier decoder outputs.
-            require(l==20&&b.ck&&b.ik,"invalid CED source");
+            require(l==20&&b.ck&&b.ik&&!b.eg,"invalid CED source");
             int rows=std::min(n,W),first=n-rows;
             rotate<<<dim3(1,rows),512,0,s>>>((t+first)->key,freq,pos+first,1,false,
                 kv->ring[l],nullptr,stridePF,1,pos+first);
@@ -554,24 +629,31 @@ struct TensorPrefill {
                 ? int(spaceBytes / (sizeof(float) * (size_t(CTX) + size_t(CTX / BLOCK_KEYS))))
                 : 512;
             static_assert(idxStep >= 1);
-            IndexTilePlan plan=sparkIndex?planIndexTile(pos,n,ratio,l,spaceBytes):IndexTilePlan{0,idxStep};
+            const bool compact=sparkIndex||int8Index;
+            IndexTilePlan plan=int8Index?planIndexTileI8(pos,n,ratio,l,spaceBytes)
+                :sparkIndex?planIndexTile(pos,n,ratio,l,spaceBytes):IndexTilePlan{0,idxStep};
             for(int i=plan.start;i<n;i+=plan.step){
                 int z=std::min(n-i,plan.step),count=(pos+i+z)/ratio;
                 if(count<=TOP)continue;
                 auto scores=(float*)space.ptr;
                 bool useBlocks=l==20&&count>KEEP_BLOCKS*BLOCK_KEYS;
-                int blockStride=sparkIndex?(count+BLOCK_KEYS-1)/BLOCK_KEYS:(CTX/BLOCK_KEYS);
-                size_t scoresFloats=sparkIndex?size_t(z)*size_t(count):size_t(idxStep)*size_t(CTX);
-                if(sparkIndex&&useBlocks){
+                int blockStride=compact?(count+BLOCK_KEYS-1)/BLOCK_KEYS:(CTX/BLOCK_KEYS);
+                size_t scoresFloats=compact?size_t(z)*size_t(count):size_t(idxStep)*size_t(CTX);
+                if(compact&&useBlocks){
                     size_t alignedEnd=(scoresFloats+31)&~size_t(31);
                     if(alignedEnd+size_t(z)*size_t(blockStride)<=spaceBytes/sizeof(float))
                         scoresFloats=alignedEnd;
                 }
-                require(scoresFloats+(useBlocks?size_t(z)*size_t(blockStride):0)<=spaceBytes/sizeof(float),
-                        "index scratch overflow");
+                size_t end=scoresFloats+(useBlocks?size_t(z)*size_t(blockStride):0);
+                // Packed INT8 tiles follow the score and block matrices.
+                const size_t packed=(end+3)&~size_t(3);
+                if(int8Index)end=packed+indexI8Scratch(count,z);
+                require(end<=spaceBytes/sizeof(float),"index scratch overflow");
                 auto blocks=scores+scoresFloats;
                 bool fullScoring=l<=20||count<=KEEP_BLOCKS*BLOCK_KEYS;
-                if(sparkIndexTile&&fullScoring&&z>=4)
+                if(int8Index)
+                    launchScoresI8(t+i,kv,banks.indexKeys[src],src,pos+i,ratio,l,z,count,scores,count,scores+packed,s);
+                else if(sparkIndexTile&&fullScoring&&z>=4)
                     launchScoresTiled(t+i,kv,src,pos+i,ratio,z,count,scores,count,s);
                 else
                     scoresTC<<<dim3((count+3)/4,z),128,0,s>>>(t+i,kv,src,pos+i,ratio,l,scores,count);
@@ -584,15 +666,17 @@ struct TensorPrefill {
         }
         // Publish at most W new keys at once, preserving the preceding W
         // in the physical 2W ring. Every query masks future and padded rows.
-        for(int i=0;i<n;i+=W){
-            int z=std::min(n-i,W),at=pos+i;
+        // Tiles below W repeat nothing: keys and values stay in L2 between the two products.
+        for(int i=0;i<n;i+=attnTile){
+            int z=std::min(n-i,attnTile),at=pos+i;
             auto row=t+i;
             rotate<<<dim3(1,z),512,0,s>>>(row->key,freq,at,1,false,kv->ring[l],nullptr,stridePF,1,at);
             int width=(std::min(W,at+z)+(l<2?0:std::min(TOP,(at+z)/ratio))+15)/16*16;
             auto a=(__half*)space.ptr,q=a+z*width*HD,p=q+z*64*HD;
             auto scores=(float*)(p+z*64*width);
             packKVTC<<<dim3(width,z),HD/2,0,s>>>(kv,at,l,src,a,width);
-            gatherTC<<<dim3(128,z),256,0,s>>>(row->q,q,64*HD,nullptr);
+            if(fused)launchRotateGather(row->q,freq,at,q,z,stridePF,s);
+            else gatherTC<<<dim3(128,z),256,0,s>>>(row->q,q,64*HD,nullptr);
             float scale=1.f/sqrtf(float(HD)),one=1,zero=0;
             times.startGemm(s);
             ok(cublasGemmStridedBatchedEx(blas,CUBLAS_OP_T,CUBLAS_OP_N,width,64,HD,&scale,
@@ -606,13 +690,28 @@ struct TensorPrefill {
                 z,CUBLAS_COMPUTE_32F,CUBLAS_GEMM_DEFAULT));
             times.stopGemm(s);
         }
-        rotate<<<dim3(64,n),512,0,s>>>(t->q,freq,pos,1,true,nullptr,nullptr,stridePF);
-        times.mark(s,PrefillTimes::Attn);
-        project(b.oa,t->q,t->oa,4096,8192,n,13,8);
+        if(fused){
+            times.mark(s,PrefillTimes::Attn);
+            // Same layout as project(): 8 groups of 4096 inputs behind the FP16 matrix.
+            auto a=(__half*)space.ptr,x=a+size_t(4096)*8192;
+            dequant(b.oa,nullptr,a,13,4096*8192);
+            launchRotateRoundGather(t->q,freq,pos,x,n,stridePF,s);
+            gemm(a,x,t->oa,1024,n,4096,stridePF,8);
+        }else{
+            rotate<<<dim3(64,n),512,0,s>>>(t->q,freq,pos,1,true,nullptr,nullptr,stridePF);
+            times.mark(s,PrefillTimes::Attn);
+            project(b.oa,t->q,t->oa,4096,8192,n,13,8);
+        }
         project(b.ob,t->oa,t->tmp,8192,D,n);
-        expand<<<grid,256,0,s>>>(t->h,&t->a,t->tmp,stridePF);
-        mixNorm<true><<<dim3(25,n),256,0,s>>>(t,b.ff,b.fs,b.fb,fn,w);
-        swapResidual<true><<<grid,256,0,s>>>(t,r,w,capture);
+        if(fused){
+            expandAt<<<grid,256,0,s>>>(t,r->h,hStride);
+            launchMixNorm<true>(t,r->h,hStride,b.ff,b.fs,b.fb,fn,w,n,s);
+            moveMix<true><<<n,24,0,s>>>(t,r);
+        }else{
+            expand<<<grid,256,0,s>>>(t->h,&t->a,t->tmp,stridePF);
+            mixNorm<true><<<dim3(25,n),256,0,s>>>(t,b.ff,b.fs,b.fb,fn,w);
+            swapResidual<true><<<grid,256,0,s>>>(t,r,w,capture);
+        }
         check(cudaGetLastError());
     }
 };

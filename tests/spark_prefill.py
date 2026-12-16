@@ -1,10 +1,11 @@
 """CPU regression tests for the DeepSeek prefill path. No server or model needed."""
 import ctypes as c
+import os
 import sys
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 import server
@@ -84,6 +85,24 @@ class Prefill(unittest.TestCase):
         previous = e.policy
         e.args.spark_encoder_cache = True
         self.assertNotEqual(e.policy, previous)
+
+    def test_snapshot_policy_tracks_rounding(self):
+        e = self.engine
+        unset = {k: v for k, v in os.environ.items() if k not in server.PREFILL_ROUNDING}
+        with patch.dict(os.environ, unset, clear=True):
+            plain = e.policy
+            keys = {plain}
+            for env in ({"TC_SPARK_INT8_EXPERTS": "1"}, {"TC_SPARK_ATTN_TILE": "16"}, {"TC_SPARK_ATTN_TILE": "1"},
+                        {"TC_FUSED_PREFILL_MAX": "16"}, {"TC_FUSED_PREFILL_MAX": "48"},
+                        {"TC_FUSED_PREFILL": "0"}, {"TC_PREFILL_THRESHOLD": "33"}):
+                with patch.dict(os.environ, env):
+                    keys.add(e.policy)
+                    # The switches do nothing without the tensor prefill.
+                    e.args.tc_prefill = False
+                    self.assertNotIn("TC_", e.policy)
+                    e.args.tc_prefill = True
+            self.assertEqual(len(keys), 8)
+            self.assertNotIn("TC_", plain)
 
 
 if __name__ == "__main__":

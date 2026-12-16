@@ -20,9 +20,22 @@ Mac에서 SSH 별칭이 `gx10`이면 `ssh gx10 '~/work2/qalt-spark/qalt-start.sh
 
 [실행 스크립트](../qalt-start.sh)는 서버를 백그라운드로 시작하고 준비 상태를 확인한다. 이미 실행 중인 서버는 재시작하지 않는다. `standby`에서는 첫 요청에 모델이 다시 로드된다. 다른 GPU 서비스는 자동으로 종료하지 않는다.
 
-스크립트는 `server-fast`로 프리필·디코드 최적화를 켜고 1214 IQ2_XXS, `fast`, 1,048,576토큰, 자동 로드, 20분 유휴 해제, 스냅샷 이름 `spark-decode-v1`을 지정한다. GPU·RAM 예산과 Prompt Lookup 설정은 `qalt.json`에서 읽는다. 새 프로세스의 로그와 PID는 저장소 아래 `logs/qalt-ds1214.log`와 `logs/qalt-ds1214.pid`에 기록한다.
+스크립트는 `server-fast`로 프리필·디코드 최적화를 켜고 1214 IQ2_XXS, `fast`, 1,048,576토큰, 자동 로드, 20분 유휴 해제, 스냅샷 이름 `spark-decode-v1`을 지정한다. GPU·RAM 예산과 Prompt Lookup 설정은 `qalt.json`에서 읽는다. 새 프로세스의 로그와 PID는 저장소 아래 `logs/qalt-ds1214.log`와 `logs/qalt-ds1214.pid`에 기록한다. `server-fast`는 [INT8 텐서 코어를 쓰는 프리필 2차 최적화](SPARK_PREFILL.md#2차-최적화-int8-텐서-코어)도 켠다. 이 문서의 디코드 수치는 그 전 빌드에서 쟀고 디코드 커널은 그대로다.
 
-기존 GX10처럼 `0.0.0.0:8089`에 인증 없이 연결을 받으므로 신뢰하는 네트워크에서만 사용한다. 로컬 연결만 허용하려면 `./qalt-spark.sh server-fast --host 127.0.0.1 --port 8089 --snapshot-namespace spark-decode-v1`로 시작한다. 직전 [프리필 최적화 버전](SPARK_PREFILL.md)의 경로로 돌아가려면 `server-fast` 대신 `server-prefill`을 사용한다.
+기존 GX10처럼 `0.0.0.0:8089`에 인증 없이 연결을 받으므로 신뢰하는 네트워크에서만 사용한다. 로컬 연결만 허용하려면 `./qalt-spark.sh server-fast --host 127.0.0.1 --port 8089 --snapshot-namespace spark-decode-v1`로 시작한다. 디코드 최적화 없이 [프리필 최적화](SPARK_PREFILL.md)만 쓰려면 `server-fast` 대신 `server-prefill`로 시작한다.
+
+### 종료
+
+모델을 먼저 내린 다음 서버를 끝낸다. 요청을 처리하는 중이면 첫 명령이 실패하고 서버는 그대로 남는다.
+
+```bash
+cd ~/work2/qalt-spark
+curl -sf -X POST http://127.0.0.1:8089/api/model/unload && kill "$(cat logs/qalt-ds1214.pid)"
+```
+
+- `qalt-start.sh`로 시작한 서버는 SIGINT를 무시한다. 작업 제어가 없는 셸은 `&`로 띄운 프로세스가 SIGINT를 무시하게 만들기 때문이다. `kill -INT`로는 끝나지 않는다.
+- 모델이 올라온 상태에서 SIGTERM만 보내면 서버는 끝나도 GPU 워커가 약 108GB를 쥔 채 남는다. GX10에서 확인했다. 이미 그렇게 됐다면 남은 `src/server.py` 프로세스에 SIGTERM을 한 번 더 보낸다.
+- 메모리는 종료하고 1~2초 뒤에 돌아온다. 그 전에 다시 시작하면 `insufficient free VRAM for attention and cache`로 실패한다.
 
 ## 전체 모델에서 측정한 결과
 
@@ -72,7 +85,7 @@ WikiText-2의 별도 01 스트림에서 20,480토큰을 프리필한 뒤 다음 
 
 ## 운영 기록
 
-GX10의 기존 수신 주소와 포트를 유지해 `./qalt-spark.sh server-fast --host 0.0.0.0 --port 8089 --snapshot-namespace spark-decode-v1`로 실행했다. 이전 버전은 `~/work2/qalt-backup-20261216-0216`에 보관했다. 모델 파일과 `qalt.json`은 그대로다.
+GX10의 기존 수신 주소와 포트를 유지해 `./qalt-spark.sh server-fast --host 0.0.0.0 --port 8089 --snapshot-namespace spark-decode-v1`로 실행했다. 모델 파일과 `qalt.json`은 그대로다. 이후 같은 명령으로 [프리필 2차 최적화 빌드](SPARK_PREFILL.md#8089-포트에-적용-후-확인한-동작)로 바꿨다.
 
 ## 재현
 
