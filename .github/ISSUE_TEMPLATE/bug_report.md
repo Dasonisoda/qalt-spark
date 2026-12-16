@@ -12,5 +12,5 @@ Include the command or request, model ID, quantization, context and routing pres
 
 ## Environment
 
-Include the commit, OS, CUDA version and redacted `qalt.cmd doctor` output.
+Include the commit, OS, CUDA version and redacted `./qalt-spark.sh doctor` output.
 Remove personal paths, tokens, prompts and private configuration before posting.

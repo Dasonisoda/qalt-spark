@@ -29,7 +29,6 @@
 
 !/docs/
 !/docs/*.md
-!/docs/qalt_release_card.png
 !/src/
 !/src/*.py
 !/src/*.cmd

@@ -28,6 +28,7 @@ Upstream [QALT](https://github.com/kea9997/QALT) is a Windows x64 3-tier CUDA Mo
 - **GB10 Decode Optimizations (`server-fast`)**: Lossless F32→BF16 router compaction, specialized Q5_K dense kernels, shared-KV tile decode attention, compact long-context indexer, and guarded partial top-p sampling — bit-identical top-1 tokens and logits across verified evaluation streams.
 - **Portable Linux Core**: POSIX `O_DIRECT`/`pread` async disk I/O (`src/async_disk.hpp`), ARM64 NEON + DotProd CPU worker (`src/worker.cpp`), and `/proc/meminfo` unified-memory budgeting.
 - **Dual Native APIs + Web Dashboard**: OpenAI (`/v1/chat/completions`), Anthropic (`/v1/messages`), streaming, parallel tool calls, automatic idle unload to standby (`0 MiB` model memory), and KV disk snapshots.
+- **Three Architectures in One Binary (`libv5090_core.so`)**: `deepseek41` (`DeepSeek-V4.1-Flash-1214`, fully verified and tuned on DGX Spark), `generic_gguf` (Llama, Qwen2/3/3.5/4, smoke-tested on DGX Spark), and `qwen_moe` (`Qwen3.8-Flash-Next`, compiled & ported to Linux unified memory / ARM64 NEON; not yet end-to-end benchmarked on DGX Spark).
 - **Minimal Runtime Dependencies**: Python 3.10+ with only `numpy`, `regex`, and `jinja2` (no PyTorch).
 
 > Upstream Windows x64 scripts (`setup.ps1`, `build.cmd`, `qalt*.cmd`) are preserved; for Windows usage and RTX 5090 benchmarks, see [`kea9997/QALT`](https://github.com/kea9997/QALT).
@@ -243,6 +244,10 @@ QALT-Spark is completely self-contained inside its repository directory (no syst
 - [docs/SPARK_DECODE.md](docs/SPARK_DECODE.md) — Decode optimizations, perplexity parity verification, and shutdown notes
 - [ENGINEERING_LOG.md](ENGINEERING_LOG.md) — Detailed engineering log and hardware analysis
 - [CONTRIBUTING.md](CONTRIBUTING.md) — Build and verification checklist
+
+## Acknowledgments
+
+Huge thanks to **[`kea9997`](https://github.com/kea9997)** for creating and open-sourcing **[`QALT`](https://github.com/kea9997/QALT)**. Its PyTorch-free CUDA/C++17 MoE architecture, low-bit IQ/Q3_K Engram kernels, MLA/NVFP4 KV cache design, and clean single-binary multi-architecture engine made this NVIDIA DGX Spark port possible.
 
 ## License & Attribution
 

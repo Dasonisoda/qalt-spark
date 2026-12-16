@@ -1,6 +1,6 @@
 ---
 name: Feature request
-about: Propose a change to QALT
+about: Propose a change to QALT-Spark
 labels: enhancement
 ---
 

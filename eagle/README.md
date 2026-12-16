@@ -1,4 +1,6 @@
-# EAGLE draft experiments
+# EAGLE draft experiments (upstream Windows archive)
+
+> **Note for DGX Spark users:** EAGLE draft heads are disabled by default on DGX Spark (`eagle_path: null`), where ~80% GPU expert residency + Prompt Lookup outperforms speculative drafting. This directory and the Windows PowerShell commands below are preserved from upstream [`kea9997/QALT`](https://github.com/kea9997/QALT) for reference.
 
 The commands below document the original 1017 experiment. The public tree contains source only. Supply your own licensed corpus, evaluation records and model assets. The 1214 runtime uses a separate matching trio of files, `eagle_1214.bin`, `shortlist_1214.i32` and `training_1214.json`.
 

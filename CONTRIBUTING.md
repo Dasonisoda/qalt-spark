@@ -1,24 +1,38 @@
-﻿# Contributing to QALT
+﻿# Contributing to QALT-Spark
 
-Keep a change focused. Describe the behavior you expected, the observed result and how to reproduce it. Include a regression test for a bug. For performance changes, report the model and quantization, GPU, context capacity, cache state, routing preset, prompt and output lengths, and the matching baseline. Separate prefill from decode and check output quality.
+QALT-Spark is the Linux `aarch64` / NVIDIA DGX Spark (GB10, `sm_121a`) port of [`kea9997/QALT`](https://github.com/kea9997/QALT). For Windows x64-specific changes, please contribute upstream to [`kea9997/QALT`](https://github.com/kea9997/QALT).
 
-## Build and check
+Keep changes focused. Describe the expected behavior, observed result, and reproduction steps. Include a regression test for bug fixes. For performance changes, report the model and quantization, hardware, context capacity, cache state, routing preset, prompt and output lengths, and matching baseline. Separate prefill from decode and verify output quality / perplexity.
 
-Follow the [Windows setup](README.md#quick-start). Run from the repository root in an x64 MSVC shell with CUDA 13, cuBLAS and Rust available. Use Python 3.12 with `regex`, `numpy` and `jinja2`.
+## Build and check (DGX Spark / Linux `aarch64`)
 
-```powershell
-.\setup.ps1 -Build
-.\qalt.cmd doctor
-$py = '.\.venv\Scripts\python.exe'
-& $py -X utf8 tests/guard.py
-& $py -X utf8 tests/universal.py
-& $py -X utf8 tests/qwen_turbo.py
-.\tests\build-numeric.cmd
-.\bin\numeric.exe
+Follow the [installation steps](README.md#installation) from the repository root with CUDA 13.0 (`nvcc`, cuBLAS), CMake 3.24+, GCC/G++ (C++17), and Python 3.11+ (`numpy`, `regex`, `jinja2`).
+
+```bash
+./build_spark.sh
+./qalt-spark.sh doctor
+
+# Model-free Python & CPU tests
+.venv/bin/python tests/guard.py
+.venv/bin/python tests/spark_prefill.py
+.venv/bin/python tests/decode_sampling.py
+
+# Model-free C++ tests
+g++ -std=c++17 -O2 -Isrc tests/prefill_ced.cpp -o build/prefill_ced && ./build/prefill_ced
+g++ -std=c++17 -O2 -Isrc tests/prefill_cache.cpp -o build/prefill_cache && ./build/prefill_cache
+g++ -std=c++17 -O2 -Isrc tests/decode_router.cpp -o build/decode_router && ./build/decode_router
+
+# Model-free CUDA kernel parity tests (sm_121a)
+nvcc -std=c++17 -O3 -arch=sm_121a -Isrc tests/prefill_index.cu -lcublas -o build/prefill_index && ./build/prefill_index
+nvcc -std=c++17 -O3 -arch=sm_121a -Isrc tests/decode_q5.cu -o build/decode_q5 && ./build/decode_q5
+nvcc -std=c++17 -O3 -arch=sm_121a -Isrc tests/decode_attention.cu -o build/decode_attention && ./build/decode_attention
+nvcc -std=c++17 -O3 -arch=sm_121a -Isrc tests/spark_expert_i8.cu -o build/spark_expert_i8 && ./build/spark_expert_i8
+nvcc -std=c++17 -O3 -arch=sm_121a -Isrc tests/spark_index_i8.cu -o build/spark_index_i8 && ./build/spark_index_i8
+nvcc -std=c++17 -O3 -arch=sm_121a -Isrc tests/spark_fused.cu -o build/spark_fused && ./build/spark_fused
 ```
 
-The guard checks 66 rejected argument combinations. The universal test reads the built DLL and checks for SM 86, 89 and 120. The numeric script compiles [tests/numeric.cu](tests/numeric.cu) for SM 120. To run it, set `CUDA_PATH` or `TOOLCHAIN` in the same shell and provide the 1017 Q8_0 DSpark GGUF in the IQ1_M pack or pass its path to the executable. Report skipped GPU or model tests explicitly. Linux currently builds a [CUDA probe](docs/LINUX_MULTIGPU.md) only.
+Report any skipped GPU or full-model tests explicitly. See [docs/SPARK_PREFILL.md](docs/SPARK_PREFILL.md) and [docs/SPARK_DECODE.md](docs/SPARK_DECODE.md) for full-model benchmark and perplexity evaluation commands.
 
 ## Keep the public tree portable
 
-Never hardcode a workstation path, drive, credential, process hook or private endpoint. Resolve bundled files relative to the repository and use environment variables or local `qalt.json` for overrides. Keep examples relative and hooks empty. Keep weights, traces, prompts, snapshots, private launchers and build output local. Check `git diff --cached` and `git status --short` before submitting. Extend the allowlist deliberately for new source types. Preserve the [ggml notice](src/LICENSE-ggml.txt) and document any new third-party terms.
+Never hardcode a workstation path, host alias, credential, process hook, or private endpoint. Resolve bundled files relative to the repository and use environment variables or local `qalt.json` for overrides. Keep examples relative and hooks empty. Keep weights, traces, prompts, snapshots, private launchers, and build output local. Check `git diff --cached` and `git status --short` before submitting. Extend the `.gitignore` allowlist deliberately for new source types. Preserve the [MIT license](LICENSE) and [ggml notice](src/LICENSE-ggml.txt), and document any new third-party terms.
