@@ -29,20 +29,86 @@ struct EngramReads {
         file.workerCount=workers.empty()?3:std::stoi(workers);
         file.open(path.c_str(),size);
     }
+    static constexpr int assocSets=65536,assocWays=4;
+    const bool associative=qalt_os::env_str("TC_SPARK_ENGRAM_CACHE")=="1";
     Arena slab{lanes*8192+4096,true},stage{lanes*row,true};
     OverlappedFile<lanes,maxWorkers> file; // drains before the pinned slabs are freed
     struct Entry {uint64_t offset=0;Byte data[row];};
-    Arena rows{65536*sizeof(Entry),true};
-    Entry* cache=(Entry*)rows.ptr;
-    EngramReads(){std::fill_n(cache,65536,Entry{});}
+    Arena rows{(associative?size_t(assocSets*assocWays)*row:65536*sizeof(Entry)),true};
+    Entry* cache=associative?nullptr:(Entry*)rows.ptr;
+    std::vector<uint64_t> assocTags;
+    std::vector<uint8_t> assocHands;
+    EngramReads(){
+        if(associative){
+            assocTags.assign(assocSets*assocWays,0);
+            assocHands.assign(assocSets,0);
+            std::memset(rows.ptr,0,size_t(assocSets*assocWays)*row);
+        }else{
+            std::fill_n(cache,65536,Entry{});
+        }
+    }
+    ~EngramReads(){cancelAnchor();}
     uint64_t address[lanes]{};
     int duplicate[lanes]{};
+    bool anchorReady=false;
+    uint64_t anchorAddr[columns]{};
     Byte* page(int i){return (Byte*)((uintptr_t(slab.ptr)+4095)&~uintptr_t(4095))+i*8192;}
     uint64_t reads=0,hits=0,probes=0,merged=0;
     unsigned occupied=0;
+    void cancelAnchor(){
+        if(!anchorReady)return;
+        Profile none{};
+        collect(0,0,none);
+        anchorReady=false;
+    }
     void clear(){
+        cancelAnchor();
+        if(associative)return;
         occupied=0;
         std::fill_n(cache,65536,Entry{});
+    }
+    void trimIfNeeded(){
+        if(!associative&&occupied>57344)clear();
+    }
+    static unsigned setIndex(uint64_t offset){
+        return unsigned(((offset/16)*11400714819323198485ull)>>48)&(assocSets-1);
+    }
+    Byte* assocPayload(unsigned set,unsigned way){
+        return rows.ptr+size_t(set*assocWays+way)*row;
+    }
+    const Byte* findCached(uint64_t offset){
+        if(associative){
+            unsigned set=setIndex(offset);
+            const uint64_t* t=&assocTags[set*assocWays];
+            for(unsigned w=0;w<assocWays;++w){
+                if(t[w]==offset){probes+=w;return assocPayload(set,w);}
+            }
+            probes+=assocWays;
+            return nullptr;
+        }
+        auto& e=slot(offset);
+        return e.offset==offset?e.data:nullptr;
+    }
+    const Byte* insertAssoc(uint64_t offset,const Byte* src){
+        unsigned set=setIndex(offset);
+        uint64_t* t=&assocTags[set*assocWays];
+        unsigned way=assocWays;
+        for(unsigned w=0;w<assocWays;++w){
+            if(t[w]==offset){way=w;break;}
+            if(!t[w]&&way==assocWays)way=w;
+        }
+        if(way==assocWays){
+            way=assocHands[set]&(assocWays-1);
+            assocHands[set]=uint8_t((way+1)&(assocWays-1));
+        }else if(!t[way]){
+            ++occupied;
+            assocHands[set]=uint8_t((way+1)&(assocWays-1));
+        }
+        t[way]=offset;
+        Byte* dst=assocPayload(set,way);
+        std::memcpy(dst,src,width);
+        if(width<row)std::memset(dst+width,0,row-width);
+        return dst;
     }
     Entry& slot(uint64_t offset){
         // Zero is never an address (GGUF data follows its directory).
@@ -59,12 +125,13 @@ struct EngramReads {
         int i=(layer*B+index)*columns+column;
         // Only rejected speculative tails can exceed one context's bound.
         // Clear between windows, never between issue and collect.
-        if(!layer&&!index&&!column&&occupied>57344)clear();
-        auto& hit=slot(offset);
+        if(!layer&&!index&&!column)trimIfNeeded();
         address[i]=offset;
         duplicate[i]=-1;
-        if(hit.offset==offset){++hits;std::memcpy(stage.ptr+i*row,hit.data,row);}
-        else {
+        if(const Byte* cached=findCached(offset)){
+            ++hits;
+            std::memcpy(stage.ptr+i*row,cached,row);
+        }else {
             for(int p=i-columns;p>=layer*B*columns;p-=columns)
                 if(file.pending[p]&&address[p]==offset){
                     duplicate[i]=p;++hits;++merged;return;
@@ -85,11 +152,16 @@ struct EngramReads {
             auto t=Profile::Clock::now();
             file.wait(i,uint32_t(off%4096+width),true);
             if(blocked)profile.engramWait+=std::chrono::duration<double,std::milli>(Profile::Clock::now()-t).count();
-            auto& hit=slot(off);
-            occupied+=!hit.offset;
-            hit.offset=off;
-            std::memcpy(hit.data,page(i)+off%4096,width);
-            std::memcpy(stage.ptr+i*row,hit.data,row);
+            if(associative){
+                const Byte* dst=insertAssoc(off,page(i)+off%4096);
+                std::memcpy(stage.ptr+i*row,dst,row);
+            }else{
+                auto& hit=slot(off);
+                occupied+=!hit.offset;
+                hit.offset=off;
+                std::memcpy(hit.data,page(i)+off%4096,width);
+                std::memcpy(stage.ptr+i*row,hit.data,row);
+            }
         }
         return stage.ptr+first*row;
     }

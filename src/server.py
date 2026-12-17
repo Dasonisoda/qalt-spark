@@ -263,6 +263,15 @@ class Template:
             ids.insert(0,self.bos)
         return ids
 
+    def encode_fragment(self, text):
+        ids = []
+        for i, piece in enumerate(self.special.split(text)):
+            if i % 2:
+                ids.append(self.bpe.vocab[piece])
+            elif piece:
+                ids.extend(self.bpe.encode(piece))
+        return ids
+
     def render(self, req):
         msgs = copy.deepcopy(req.get("messages"))
         require(isinstance(msgs, list) and msgs, "messages must be a nonempty list")
@@ -327,19 +336,12 @@ class Template:
         return prompt + prefix, prompt.endswith("<think>"), allowed, prefix
 
 
-def sample(logits, temperature, top_p):
+def sample(logits, temperature, top_p, penalties=None):
+    scores = penalties.apply(logits) if (penalties is not None and penalties.active) else logits
     if not temperature:
-        return int(logits.argmax())
-    import numpy as np
-    scores = logits.astype(np.float64)
-    scores -= scores.max()
-    probs = np.exp(scores / temperature)
-    probs /= probs.sum()
-    if top_p < 1:
-        order = np.argsort(-probs)
-        probs[order[np.cumsum(probs[order]) - probs[order] >= top_p]] = 0
-        probs /= probs.sum()
-    return int(np.random.choice(len(probs), p=probs))
+        return int(scores.argmax())
+    import qwen_spec
+    return qwen_spec.draw(qwen_spec.distribution(scores, temperature, top_p))
 
 
 class ModelSpec(c.Structure):
@@ -375,6 +377,9 @@ def load_library(runner=False):
     lib.qalt_draft_status.argtypes = [p,p,p]
     lib.qalt_draft.argtypes = [p,i,i,p,p]
     lib.qalt_verify.argtypes = [p,p,i,p,p]
+    if hasattr(lib, "qalt_verify_sample"):
+        lib.qalt_verify_sample.argtypes = [p, p, i, c.c_double, c.c_double, p, p, p, p, p]
+        lib.qalt_verify_sample.restype = i
     lib.qalt_accept.argtypes = [p,i]
     lib.qalt_spec.argtypes = [p]
     lib.qalt_spec.restype = c.POINTER(ModelSpec)
@@ -895,6 +900,8 @@ class Engine:
             if key.startswith("TC_"):
                 # Covers TC_MTP, TC_SPARK_PATH, TC_SPARK_DK, TC_SPARK_SLOTS, TC_SPARK_TWO.
                 del os.environ[key]
+        if "QALT_SPARK_GPU_SAMPLE" not in env:
+            os.environ.pop("QALT_SPARK_GPU_SAMPLE", None)
         os.environ.update(env)
         if self.qwen:
             os.environ.pop("TC_TENSOR_PREFILL", None)
@@ -1027,6 +1034,14 @@ class Engine:
         key = f"{a.preset}/{self.mode}/{cap}/{a.tc_prefill}/{a.layer_prefill}"
         if not self.gguf and (self.ced or a.spark_encoder_cache or a.spark_fill_empty):
             key += f"/spark-{int(self.ced)}{int(a.spark_encoder_cache)}{int(a.spark_fill_empty)}"
+        if not self.gguf and (getattr(a, "spark_decode_cache", False) or getattr(a, "spark_encoder_cap", None)
+                              or getattr(a, "spark_lfu_decay", None) or "TC_ADMISSION" in os.environ
+                              or "TC_SPARK_TINYLFU" in os.environ or "TC_SPARK_CED_ENCODER_LAYERS" in os.environ):
+            key += (f"/dcache-{int(bool(getattr(a, 'spark_decode_cache', False)))}"
+                    f"-cap={os.environ.get('TC_SPARK_ENCODER_CAP', '384')}"
+                    f"-lfu={os.environ.get('TC_LFU_DECAY', '32')}"
+                    f"-adm={int('TC_ADMISSION' in os.environ or 'TC_SPARK_TINYLFU' in os.environ)}"
+                    f"-el={os.environ.get('TC_SPARK_CED_ENCODER_LAYERS', 'auto')}")
         if not self.gguf and a.tc_prefill:
             # Never extend a snapshot with differently rounded states.
             key += "".join(f"/{k}={os.environ[k]}" for k in PREFILL_ROUNDING if k in os.environ)
@@ -1184,7 +1199,12 @@ class Engine:
         self.check(self.lib.qalt_stats(self.ptr, counters)==0)
         return counters
 
-    def generate(self, ids, out, limit, temp, top_p, poll, source, on_prefix=None):
+    def generate(self, ids, out, limit, temp, top_p, poll, source, on_prefix=None,
+                 penalties=None, loop_action="conclude"):
+        from reasoning_loop import CONCLUDE_MESSAGE, PenaltyTracker, ReasoningLoopGuard
+        pen = penalties if penalties is not None else PenaltyTracker()
+        guard = ReasoningLoopGuard(loop_action)
+        conclude_ids = self.chat.encode_fragment(CONCLUDE_MESSAGE) if loop_action == "conclude" else []
         before = self.stats()
         start = clock()
         self.telemetry.begin(source, len(ids), start)
@@ -1200,32 +1220,57 @@ class Engine:
             spec = None
             if self.spec_cfg:
                 from qwen_spec import Speculator
-                spec = Speculator(self, ids, self.spec_cfg, temp, top_p)
+                spec = Speculator(self, ids, self.spec_cfg, temp, top_p, penalties=pen)
             queue = []
+            forced_queue = []
             for i in range(limit):
-                if i and spec:
+                from_forced = False
+                if forced_queue:
+                    self.step(token)
+                    if spec and spec.lookup:
+                        spec.lookup.append(token)
+                    token = forced_queue.pop(0)
+                    from_forced = True
+                elif i and spec:
                     if not queue:
                         queue = spec.batch(token, limit-i)
                         batch_start = i
                     token = queue.pop(0)
-                elif i and self.generic and not temp:
+                elif i and self.generic and not temp and not pen.active:
                     token = self.lib.decoder_step(self.ptr, token, 1, None)
                     self.check(token >= 0)
                 else:
                     if i:
                         self.predict(token)
-                    token = sample(self.logits, temp, top_p)
+                    token = sample(self.logits, temp, top_p, penalties=pen)
                 generated.append(token)
+                pen.add(token)
                 now = clock()
                 if not i:
                     first = now
                 self.telemetry.token(i, first, now, out.thinking)
                 poll()
                 eos = token in self.chat.eog if self.chat.generic else token == self.chat.eos
+                piece = ""
+                was_thinking = out.thinking
+                in_tool = out.block is not None
                 if not eos:
-                    out.feed(decode.decode(self.chat.bpe.raw(token)))
+                    piece = decode.decode(self.chat.bpe.raw(token))
+                    out.feed(piece)
                 stopped = eos or out.done
-                if i and spec and (not queue or stopped):
+                guard_action = None
+                if not stopped and not from_forced and not forced_queue and piece:
+                    guard_action = guard.feed(piece, was_thinking and out.thinking, in_tool or out.block is not None)
+                    if guard_action == "stop":
+                        stopped = True
+                    elif guard_action == "conclude":
+                        if queue:
+                            queue.clear()
+                        if conclude_ids and (limit - i - 1) >= len(conclude_ids) + 1:
+                            forced_queue = list(conclude_ids)
+                        else:
+                            stopped = True
+                if i and spec and not from_forced and (not queue or stopped):
                     spec.commit(generated[batch_start:])
                     now = clock()
                 if stopped:
@@ -1247,6 +1292,7 @@ class Engine:
                        tool_calls=len(out.calls), finish_reason=finish)
         if spec:
             metrics.update(spec.metrics())
+        metrics.update(guard.metrics())
         gpu, ram, ng, nh, io, kv, tokens = self.stats()
         if after_prefill is not None:
             metrics.update(ced_skipped_tokens=self.ced_skipped,
@@ -1554,6 +1600,13 @@ class DecoderSession:
         temp = float(req["temperature"]) if req.get("temperature") is not None else 0
         top_p = float(req["top_p"]) if req.get("top_p") is not None else 1
         require(0 <= temp <= 2 and 0 < top_p <= 1, "invalid temperature or top_p")
+        presence = float(req["presence_penalty"]) if req.get("presence_penalty") is not None else float(getattr(a, "presence_penalty", 0.0))
+        frequency = float(req["frequency_penalty"]) if req.get("frequency_penalty") is not None else float(getattr(a, "frequency_penalty", 0.0))
+        repetition = float(req["repetition_penalty"]) if req.get("repetition_penalty") is not None else float(getattr(a, "repetition_penalty", 1.0))
+        require(-2 <= presence <= 2 and -2 <= frequency <= 2 and 0.5 <= repetition <= 2.0,
+                "invalid presence_penalty, frequency_penalty or repetition_penalty")
+        loop_action = req.get("reasoning_loop") if req.get("reasoning_loop") is not None else getattr(a, "reasoning_loop", "conclude")
+        require(loop_action in ("off", "stop", "conclude"), "invalid reasoning_loop")
         limit = req.get("max_completion_tokens")
         if limit is None:
             limit = req.get("max_tokens")
@@ -1583,9 +1636,12 @@ class DecoderSession:
                      (req.get("tools") or []) if engine.chat.qwen else None, engine.chat.bare_json)
         if prefix:
             out.feed(prefix)
+        from reasoning_loop import PenaltyTracker
+        penalties = PenaltyTracker(presence, frequency, repetition)
         try:
             finish, usage, metrics = engine.generate(ids, out, min(limit, a.ctx-len(ids)),
-                                                     temp, top_p, self.poll, source, adapter.start if adapter else None)
+                                                     temp, top_p, self.poll, source, adapter.start if adapter else None,
+                                                     penalties=penalties, loop_action=loop_action)
         except (ValueError, RecursionError) as exc:
             return self.error(500, f"Invalid model output ({exc})")
         extra = {}
@@ -1883,11 +1939,22 @@ def options(argv=None, config=None):
     p.add_argument("--spark-q5", action="store_true", help="use specialized Q5_K projections")
     p.add_argument("--spark-compact-index", action="store_true", help="restrict long-context scoring to selected key blocks")
     p.add_argument("--spark-attn", action="store_true", help="use GB10 decode attention kernels")
+    p.add_argument("--spark-gpu-sample", action=argparse.BooleanOptionalAction, default=False, help="run decode softmax, top-p candidates and speculative rejection on GPU")
+    p.add_argument("--spark-engram-cache", action=argparse.BooleanOptionalAction, default=False, help="use 262K 4-way set-associative non-wiping Engram cache")
+    p.add_argument("--spark-decode-cache", action=argparse.BooleanOptionalAction, default=False, help="enable TinyLFU decode admission, 512-step LFU decay and layer-20 FFN quota rebalance")
+    p.add_argument("--spark-encoder-cap", type=int, metavar="N", help="maximum resident experts per encoder layer, 48..384 (default 384)")
+    p.add_argument("--spark-lfu-decay", type=int, metavar="N", help="LFU halving interval in layer visits, 1..65536")
+    p.add_argument("--spark-gpu-dispatch", action=argparse.BooleanOptionalAction, default=False, help="pipeline GPU-side all-hit expert dispatch with 1-layer lookahead and MoE graphs")
     p.add_argument("--auto-snapshot", action=argparse.BooleanOptionalAction, default=False)
     p.add_argument("--snapshot-namespace", default=os.getenv("QALT_SNAPSHOT_NAMESPACE"), help="isolated subdirectory for test servers")
+    p.add_argument("--reasoning-loop", choices=("off", "stop", "conclude"), help="reasoning loop guard (default conclude)")
+    p.add_argument("--presence-penalty", type=float, help="default OpenAI presence_penalty (-2..2)")
+    p.add_argument("--frequency-penalty", type=float, help="default OpenAI frequency_penalty (-2..2)")
+    p.add_argument("--repetition-penalty", type=float, help="default HF repetition_penalty (0.5..2.0)")
     p.add_argument("--exit-on-stdin-eof", action="store_true", help="for managed subprocesses")
     p.set_defaults(**{k: cfg[k] for k in ("host", "port", "preset", "ctx", "drives", "vram_guard_mib",
-                                            "hooks", "auto_load", "idle_unload_min")})
+                                            "hooks", "auto_load", "idle_unload_min",
+                                            "reasoning_loop", "presence_penalty", "frequency_penalty", "repetition_penalty")})
     a = p.parse_args(argv)
     a.explicit_preset = any(arg.split("=")[0] == "--preset" for arg in (sys.argv[1:] if argv is None else argv))
     a.requested_tier = ("vram-only" if a.prefill_vram_only or a.prefill_ram_cap == 0 else
@@ -1933,23 +2000,30 @@ def options(argv=None, config=None):
     env = dict(TC_ROOMY="1", TC_RAM_MIB=str(40960 if a.tc_prefill else HOST_MIB), TC_LFU="1", TC_PREFILL="8")
     for flag in ("spark_encoder_cache", "spark_fill_empty", "spark_index", "spark_index_tile", "spark_read_ahead",
                  "spark_router", "spark_q5", "spark_compact_index", "spark_attn",
-                 "spark_int8_index", "spark_int8_experts", "spark_fused_norm"):
+                 "spark_int8_index", "spark_int8_experts", "spark_fused_norm",
+                 "spark_engram_cache", "spark_decode_cache", "spark_gpu_dispatch"):
         if getattr(a, flag):
             env["TC_" + flag.upper()] = "1"
-    for flag, limit in (("spark_attn_tile", 128), ("spark_engram_io", 64)):
+    if a.spark_gpu_sample:
+        env["QALT_SPARK_GPU_SAMPLE"] = "1"
+    for flag, low, limit, key in (("spark_attn_tile", 1, 128, "TC_SPARK_ATTN_TILE"),
+                                  ("spark_engram_io", 1, 64, "TC_SPARK_ENGRAM_IO"),
+                                  ("spark_encoder_cap", 48, 384, "TC_SPARK_ENCODER_CAP"),
+                                  ("spark_lfu_decay", 1, 65536, "TC_LFU_DECAY")):
         value = getattr(a, flag)
         if value is None:
             continue
-        if not 1 <= value <= limit:
-            p.error(f"--{flag.replace('_', '-')} must be 1..{limit}")
-        env["TC_" + flag.upper()] = str(value)
+        if not low <= value <= limit:
+            p.error(f"--{flag.replace('_', '-')} must be {low}..{limit}")
+        env[key] = str(value)
     if not a.tc_prefill and (a.spark_int8_index or a.spark_int8_experts or a.spark_fused_norm or a.spark_attn_tile):
         print("warning: --spark-int8-index, --spark-int8-experts, --spark-fused-norm and --spark-attn-tile "
               "have no effect without --tc-prefill", file=sys.stderr, flush=True)
     # Engine.__init__ clears inherited TC_* variables. Forward only explicitly
     # supported diagnostics and A/B controls to the spawned DeepSeek worker.
-    for key in ("TC_PREFILL_PROFILE", "TC_FUSED_PREFILL", "TC_FUSED_PREFILL_MAX", "TC_PREFILL_THRESHOLD", "TC_SPIN_SYNC"):
-        if key in os.environ:
+    for key in ("TC_PREFILL_PROFILE", "TC_FUSED_PREFILL", "TC_FUSED_PREFILL_MAX", "TC_PREFILL_THRESHOLD", "TC_SPIN_SYNC",
+                "TC_ADMISSION", "TC_SPARK_TINYLFU", "TC_SPARK_CED_ENCODER_LAYERS", "QALT_SPARK_GPU_SAMPLE"):
+        if key in os.environ and key not in env:
             env[key] = os.environ[key]
     if a.layer_prefill:
         env["TC_LAYER_PREFILL"] = "16"

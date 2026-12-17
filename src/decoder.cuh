@@ -7,6 +7,8 @@
 #include "ced_prefill.hpp"
 #include "layer_prefill.cuh"
 #include "self_spec.cuh"
+#include "spark_sample.cuh"
+#include "spark_dispatch.cuh"
 #include "hidden.hpp"
 #ifdef TWIN_BLAS
 #include "blas.cuh"
@@ -61,8 +63,10 @@ struct Decoder {
     std::unique_ptr<Blas> blas;
 #endif
     Twin t;
-    // Spark borrows both Twin streams and must release its graphs first.
+    // Spark and SparkDispatch borrow Twin streams and must release their graphs first.
     std::unique_ptr<Spark> spark;
+    std::unique_ptr<SparkDispatch> gpuDispatch;
+    const bool sparkGpuDispatch=qalt_os::env_str("TC_SPARK_GPU_DISPATCH")=="1";
     int sparkSeededPos=-1,sparkPos=-1,sparkAnchor=-1,sparkCount=0;
     int sparkOut[T]{};
     float sparkConf[T]{};
@@ -175,6 +179,16 @@ struct Decoder {
     }
     std::mutex guard;
     Arena winners{B*sizeof(int),true},deviceWinners{B*sizeof(int)};
+    Arena sampleHost{sizeof(SampleHostReply)+8192,true};
+    struct SampleRequest {
+        double temp=0.0,top_p=1.0;
+        const double* u_rand=nullptr;
+        const SamplePenalties* pen=nullptr;
+        int* emitted=nullptr;
+        int* matched=nullptr;
+        int* u_consumed=nullptr;
+        int emittedCount=0;
+    };
     std::unique_ptr<HiddenWriter> dump;
     Ref ref(std::string key,int type,int n,int m=1){
         auto it=t.index.dir.find(key+".weight");
@@ -243,6 +257,7 @@ struct Decoder {
         }
         for(int k=0;k<B;k++)check(cudaMemcpy(d[k].freq,freqs,sizeof freqs,cudaMemcpyHostToDevice));
         if(sparkFile)spark=std::make_unique<Spark>(*sparkFile,timeline,d,t.compute,t.transfer);
+        if(sparkGpuDispatch)gpuDispatch=std::make_unique<SparkDispatch>();
         t.index.read(ref("token_embd",13,D,V),embeddings.ptr);
         head=load("output",13,D,V);
         out_norm=(const float*)load("output_norm",0,D);
@@ -350,7 +365,43 @@ struct Decoder {
             }
         }
     }
+    void prefetchNextAnchor(int nextPos,int nextTok){
+        if(!lookups.associative||nextTok<=1||nextTok>=V||nextPos<=0||nextPos>=maxCtx)return;
+        lookups.cancelAnchor();
+        uint64_t hash=0;
+        for(int k=0;k<4;k++){
+            int tok=k==0?nextTok:(nextPos>=k?history[nextPos-k]:-1);
+            hash^=salts[0][k]*uint64_t(tok>=0?remap[tok]:2);
+            if(k==0)continue;
+            for(int c=(k-1)*8;c<k*8;c++){
+                uint64_t id=base[0][c]+hash%prime[0][c];
+                uint64_t off=lookups.start+(firstRow[0]+id)*lookups.width;
+                lookups.anchorAddr[c]=off;
+                lookups.issue(0,0,c,off);
+            }
+        }
+        lookups.anchorReady=true;
+    }
+    void prefetchEngramLayer(int j,int count){
+        for(int i=0;i<count;i++){
+            if(j==0&&i==0&&lookups.anchorReady){
+                uint64_t want[EngramReads::columns]{};
+                forRows(0,pos,[&](int c,uint64_t off){want[c]=off;});
+                bool same=true;
+                for(int c=0;c<EngramReads::columns;++c){
+                    if(want[c]!=lookups.anchorAddr[c]){same=false;break;}
+                }
+                if(same){
+                    lookups.anchorReady=false;
+                    continue;
+                }
+                lookups.cancelAnchor();
+            }
+            forRows(j,pos+i,[&](int c,uint64_t off){lookups.issue(j,i,c,off);});
+        }
+    }
     void prefetchEngram(int count){
+        lookups.cancelAnchor();
         for(int j=0;j<2;j++)for(int i=0;i<count;i++)
             forRows(j,pos+i,[&](int c,uint64_t off){lookups.issue(j,i,c,off);});
     }
@@ -462,6 +513,7 @@ struct Decoder {
     // verifier overwrites each position before a later query can use it.
     int speculate(int last,int n,int layers,float cutoff,int* ids,float* probs,int* hits){
         auto s=t.compute.s;
+        lookups.cancelAnchor();
         written(pos+n);
         auto stats=(SpecResult*)((Work*)t.workspace.ptr)->norm;
         auto host=(SpecResult*)winners.ptr;
@@ -476,8 +528,7 @@ struct Decoder {
                 if(b.eg){
                     CachedRows rows{};
                     forRows(l==1?0:1,at,[&](int c,uint64_t off){
-                        auto& entry=lookups.slot(off);
-                        if(entry.offset==off)rows.row[c]=entry.data;
+                        rows.row[c]=lookups.findCached(off);
                     });
                     fetchCached<<<24,160,0,s>>>(d,rows);
                     decodeEngram(d,1,lookups.width==110,s);
@@ -501,8 +552,10 @@ struct Decoder {
         }
         return n;
     }
-    int window(const int* tokens,int count,bool predict,int* output,TwinResult* reports,uint64_t* stats,bool scoreOnly=false,bool defer=false,float* logits=nullptr){
+    int window(const int* tokens,int count,bool predict,int* output,TwinResult* reports,uint64_t* stats,bool scoreOnly=false,bool defer=false,float* logits=nullptr,SampleRequest* sampleReq=nullptr){
         require(count>=(defer?1:2)&&count<=B&&pos>0&&pos+count<=maxCtx&&t.stripe&&count<=t.stripe->width,"bad verification window");
+        if(sampleReq)validateSampleArgs(tokens,count,V,sampleReq->temp,sampleReq->top_p,sampleReq->u_rand,sampleReq->pen,sampleReq->emitted,sampleReq->matched);
+        else require(output!=nullptr,"missing window output");
         auto s=t.compute.s;
         written(pos+count);
         std::fill_n(reports,count*L,TwinResult{});
@@ -514,24 +567,95 @@ struct Decoder {
             check(cudaMemcpyAsync(d[i].embed,input,sizeof(d->embed),cudaMemcpyHostToDevice,s));
             embed<<<20,256,0,s>>>(d+i);
         }
-        prefetchEngram(count);
+        prefetchEngramLayer(0,count);
         Window window;
-        for(int l=0;l<L;l++){
-            auto& b=blocks[l];
-            if(b.eg){
-                int j=l==1?0:1;
-                for(int i=0;i<count;i++)lookups.collect(j,i,t.prof);
-                check(cudaMemcpy2DAsync(d->eg,sizeof(State),lookups.stage.ptr+j*B*sizeof(d->eg),sizeof(d->eg),
-                                        sizeof(d->eg),count,cudaMemcpyHostToDevice,s));
-                decodeEngram(d,count,lookups.width==110,s);
-                matrix(b.eg,d->egx,d->egkv,6144,5*D,count);
-                augment<<<dim3(4,count),256,0,s>>>(d,b.en);
+        bool useGpuDispatch=gpuDispatch&&t.stripe&&t.turbo&&t.mmq&&t.cpuLimit==0&&!t.prof.events[0]&&!trace.is_open()&&!dump
+#ifdef TWIN_BLAS
+            &&!blas
+#endif
+            &&gpuDispatch->prepareFixedWeights(t);
+        if(useGpuDispatch){
+            auto* w=(Work*)t.workspace.ptr;
+            gpuDispatch->beginWindow(t,pos,count,s);
+            bool engramCollected[2]{};
+            int inflight[2]{};
+            int nInflight=0;
+            auto layerNeedsTaps=[&](int l){
+                return l>=37&&(spark||(draft&&l<39)||(dump&&dump->multi&&predict));
+            };
+            auto retireOldest=[&]()->int{
+                int m=inflight[0];
+                inflight[0]=inflight[1];
+                --nInflight;
+                gpuDispatch->layerDone[m].await();
+                int st=gpuDispatch->hostReplies[m].status;
+                require(st!=SparkInvalid,"invalid verification route");
+                if(st==SparkHit){
+                    gpuDispatch->replayHitLayer(t,m,count,reports,window);
+                    return -1;
+                }
+                if(nInflight>0){
+                    check(cudaStreamSynchronize(s));
+                    nInflight=0;
+                }
+                gpuDispatch->restoreSnapshot(m,count,d,w,timeline,compactIndex,s);
+                window.run(t,d,m,count,reports);
+                expand<<<dim3(20,count),256,0,s>>>(d->h,&d->b,d->ff,sizeof(State)/4);
+                if(layerNeedsTaps(m))
+                    tap_mean<<<dim3(D/256,count),256,0,s>>>(d,d->taps+(m-37)*D,sizeof(State)/sizeof(float));
+                gpuDispatch->syncDirtyLayers(t,s,false);
+                return m+1;
+            };
+            int l=0;
+            while(l<L){
+                if(nInflight==2){
+                    int resumeAt=retireOldest();
+                    if(resumeAt>=0){l=resumeAt;continue;}
+                }
+                auto& b=blocks[l];
+                if(b.eg){
+                    int j=l==1?0:1;
+                    if(!engramCollected[j]){
+                        for(int i=0;i<count;i++)lookups.collect(j,i,t.prof);
+                        if(j==0)prefetchEngramLayer(1,count);
+                        engramCollected[j]=true;
+                    }
+                    check(cudaMemcpy2DAsync(d->eg,sizeof(State),lookups.stage.ptr+j*B*sizeof(d->eg),sizeof(d->eg),
+                                            sizeof(d->eg),count,cudaMemcpyHostToDevice,s));
+                    decodeEngram(d,count,lookups.width==110,s);
+                    matrix(b.eg,d->egx,d->egkv,6144,5*D,count);
+                    augment<<<dim3(4,count),256,0,s>>>(d,b.en);
+                }
+                attention(l,b,count);
+                gpuDispatch->submitLayer(t,d,w,timeline,compactIndex,l,count,layerNeedsTaps(l),graphs,s);
+                inflight[nInflight++]=l;
+                ++l;
+                if(l==L){
+                    while(nInflight>0){
+                        int resumeAt=retireOldest();
+                        if(resumeAt>=0){l=resumeAt;break;}
+                    }
+                }
             }
-            attention(l,b,count);
-            window.run(t,d,l,count,reports);
-            expand<<<dim3(20,count),256,0,s>>>(d->h,&d->b,d->ff,sizeof(State)/4);
-            if(l>=37&&(spark||(draft&&l<39)||(dump&&dump->multi&&predict)))
-                tap_mean<<<dim3(D/256,count),256,0,s>>>(d,d->taps+(l-37)*D,sizeof(State)/sizeof(float));
+        }else{
+            for(int l=0;l<L;l++){
+                auto& b=blocks[l];
+                if(b.eg){
+                    int j=l==1?0:1;
+                    for(int i=0;i<count;i++)lookups.collect(j,i,t.prof);
+                    if(j==0)prefetchEngramLayer(1,count);
+                    check(cudaMemcpy2DAsync(d->eg,sizeof(State),lookups.stage.ptr+j*B*sizeof(d->eg),sizeof(d->eg),
+                                            sizeof(d->eg),count,cudaMemcpyHostToDevice,s));
+                    decodeEngram(d,count,lookups.width==110,s);
+                    matrix(b.eg,d->egx,d->egkv,6144,5*D,count);
+                    augment<<<dim3(4,count),256,0,s>>>(d,b.en);
+                }
+                attention(l,b,count);
+                window.run(t,d,l,count,reports);
+                expand<<<dim3(20,count),256,0,s>>>(d->h,&d->b,d->ff,sizeof(State)/4);
+                if(l>=37&&(spark||(draft&&l<39)||(dump&&dump->multi&&predict)))
+                    tap_mean<<<dim3(D/256,count),256,0,s>>>(d,d->taps+(l-37)*D,sizeof(State)/sizeof(float));
+            }
         }
         stats[0]=window.unique;stats[1]=window.reused;stats[2]=window.avoided;
         if(spark&&!predict)for(int i=0;i<count;i++)seedSpark(d+i,pos+i);
@@ -545,6 +669,17 @@ struct Decoder {
             check(cudaStreamSynchronize(s));pos+=count;return count;
         }
         matrix(head,d->x,d->head,D,V,count);
+        if(sampleReq){
+            static_assert(sizeof(SampleScratch)<=B*sizeof(AttentionScratch));
+            int rc=sampleVerifyRows(
+                d->head,sizeof(State)/sizeof(float),V,tokens,count,
+                sampleReq->temp,sampleReq->top_p,sampleReq->u_rand,sampleReq->pen,
+                attnTmp.ptr,sampleHost.ptr,(int*)deviceWinners.ptr,(int*)winners.ptr,
+                sampleReq->emitted,sampleReq->matched,sampleReq->u_consumed,s);
+            sampleReq->emittedCount=rc;
+            if(rc>=1)prefetchNextAnchor(pos+rc,sampleReq->emitted[rc-1]);
+            return rc;
+        }
         auto ids=(int*)winners.ptr;
         greedy<<<count,512,0,s>>>(d,(int*)deviceWinners.ptr);
         check(cudaMemcpyAsync(ids,deviceWinners.ptr,count*sizeof(int),cudaMemcpyDeviceToHost,s));
@@ -555,6 +690,7 @@ struct Decoder {
                 require(ids[i]>=0,"invalid verification logits");
                 output[i]=ids[i];
             }
+            if(count==1)prefetchNextAnchor(pos+1,output[0]);
             return count;
         }
         // Future KV, compression pairs and token ids are addressed by absolute
@@ -576,6 +712,7 @@ struct Decoder {
                 bool encoderOnly=false,bool publish=true,bool staged=false,int following=0){
         require(layer&&n>0&&n<=maxCtx-pos,"invalid layer prefill");
         auto s=t.compute.s;
+        lookups.cancelAnchor();
         auto tile=(Work*)t.workspace.ptr;
         for(int i=0;i<n;i++)require(tokens[i]>=0&&tokens[i]<V,"bad prompt id");
         std::copy_n(tokens,n,history.data()+pos);
@@ -593,7 +730,7 @@ struct Decoder {
             // The future joins before the first consumer and on every unwind.
             bool overlap=t.turbo&&layer->tc&&count>=128;
             auto collect=[&](Byte* dst,int at,int first,int last,int i,int rows){
-                if(lookups.occupied>57344)lookups.clear();
+                lookups.trimIfNeeded();
                 for(int a=first;a<last;a++)for(int j=0;j<rows;j++)
                     forRows(a,at+i+j,[&](int c,uint64_t off){lookups.issue(a,j,c,off);});
                 for(int a=first;a<last;a++)for(int j=0;j<rows;j++)

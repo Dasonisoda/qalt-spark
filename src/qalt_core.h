@@ -46,8 +46,22 @@ TWIN_API int qalt_step(ArchRunner*,int,int,TwinResult*);
 TWIN_API int qalt_eval(ArchRunner*,const int*,int,float*);
 // Verify 1..8 tokens and commit the consumed prefix before any other eval.
 // Draft logits follow the Qwen draft vocab or the DeepSeek EAGLE shortlist.
+typedef struct {
+    const int* ids;
+    const int* counts;
+    int count;
+    uint32_t new_draft_mask;
+    double presence;
+    double frequency;
+    double repetition;
+} QaltPenalties;
 TWIN_API int qalt_draft(ArchRunner*,int token,int depth,float* logits,float* confidence);
 TWIN_API int qalt_verify(ArchRunner*,const int*,int,float* logits,int* choices);
+// Device-assisted verification, optional logit penalties, and sampling (greedy when
+// temp==0, softmax + top_p + point-mass speculative rejection when temp>0). Returns
+// emitted count (1..n), -2 if unsupported by this runner (without poisoning), or -1 on error.
+TWIN_API int qalt_verify_sample(ArchRunner*,const int*,int,double temp,double top_p,
+    const double* u_rand,const QaltPenalties* penalties,int* emitted,int* matched,int* u_consumed);
 TWIN_API int qalt_accept(ArchRunner*,int consumed);
 TWIN_API int qalt_draft_status(ArchRunner*,uint64_t* hits,uint64_t* routes);
 TWIN_API int qalt_deepseek_ram_hits(ArchRunner*,uint64_t* hits);

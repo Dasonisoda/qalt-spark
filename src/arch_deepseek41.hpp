@@ -70,6 +70,25 @@ struct arch_deepseek41 final:ArchRunner {
         catch(...){d->t.poisoned=true;throw;}
         return 0;
     }
+    int verifySample(const int* x,int n,double temp,double top_p,const double* u_rand,
+                     const QaltPenalties* penalties,int* emitted,int* matched,int* u_consumed){
+        std::lock_guard<std::mutex> lock(d->guard);
+        idle();
+        tc::SamplePenalties sp{};
+        const tc::SamplePenalties* spPtr=nullptr;
+        if(penalties){
+            sp={penalties->ids,penalties->counts,penalties->count,penalties->new_draft_mask,
+                penalties->presence,penalties->frequency,penalties->repetition};
+            spPtr=&sp;
+        }
+        tc::validateSampleArgs(x,n,V,temp,top_p,u_rand,spPtr,emitted,matched);
+        check(cudaSetDevice(0));
+        uint64_t reuse[3];
+        Decoder::SampleRequest req{temp,top_p,u_rand,spPtr,emitted,matched,u_consumed,0};
+        try{pending=d->window(x,n,true,nullptr,reports,reuse,false,true,nullptr,&req);}
+        catch(...){d->t.poisoned=true;throw;}
+        return req.emittedCount;
+    }
     int commit(int n){
         std::lock_guard<std::mutex> lock(d->guard);
         require(n>=1&&n<=pending,"invalid accepted DeepSeek prefix");
@@ -81,7 +100,8 @@ struct arch_deepseek41 final:ArchRunner {
                 auto& layer=d->t.stripe->layers[l];
                 auto& r=reports[i*L+l];
                 for(int k=0;k<K;k++)if(r.weight[k]>0){
-                    layer.entries.touch(r.id[k],d->t.epoch);
+                    if(layer.entries.touch(r.id[k],d->t.epoch)<0&&d->t.stripe->tinyLfu)
+                        layer.entries.noteAccess(r.id[k]);
                     layer.host.touch(r.id[k],d->t.epoch);
                 }
             }

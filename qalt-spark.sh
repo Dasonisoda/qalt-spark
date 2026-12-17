@@ -36,7 +36,8 @@ case "$cmd" in
     server-fast|server-prefill)
         if [[ "$cmd" == server-fast ]]; then
             export QALT_SPARK_TOP_P="${QALT_SPARK_TOP_P:-1}"
-            set -- --spark-router --spark-q5 --spark-compact-index --spark-attn "$@"
+            set -- --spark-router --spark-q5 --spark-compact-index --spark-attn \
+                --spark-gpu-sample --spark-engram-cache --spark-decode-cache "$@"
         fi
         # Only matters with --no-spark-int8-experts: DP4A beats FP16 up to about 48 tokens per expert.
         export TC_FUSED_PREFILL_MAX="${TC_FUSED_PREFILL_MAX:-48}"

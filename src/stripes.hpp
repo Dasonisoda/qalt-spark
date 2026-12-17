@@ -44,6 +44,7 @@ struct Striped {
     int extraCount=0;
     // Let long prompts claim slots that never held an expert.
     bool fillEmpty=false;
+    bool decodeCache=false,tinyLfu=false;
     uint64_t bypasses=0;
     ~Striped(){if(streaming)std::fprintf(stderr,"admission_bypasses=%llu\n",(unsigned long long)bypasses);}
     explicit Striped(Index& idx,Pool& gpu,int ramMiB=-1){
@@ -53,7 +54,9 @@ struct Striped {
         for(auto& router:idx.router)gpu.rowBytes=std::max<size_t>(gpu.rowBytes,3*unit+router.bytes);
         size_t core=L*gpu.rowBytes;
         size_t ring=0;
-        if(qalt_os::env_has("TC_ADMISSION")){
+        decodeCache=qalt_os::env_str("TC_SPARK_DECODE_CACHE")=="1";
+        tinyLfu=decodeCache||qalt_os::env_str("TC_SPARK_TINYLFU")=="1";
+        if(qalt_os::env_has("TC_ADMISSION")||tinyLfu){
             // A single scratch ring is safe across layers because selected.await
             // drains the previous layer before reserveSlot can run again.
             ring=K*12*MiB;
@@ -99,6 +102,8 @@ struct Striped {
         }
         require(sum==100,"stripe percentages must sum to 100");
         bool aging=opt("TC_LFU",1)!=0;
+        unsigned decay=opt("TC_LFU_DECAY",32u);
+        require(decay>=1&&decay<=65536,"bad LFU decay");
         for(int l=0;l<L;l++){
             auto& r=layers[l];
             uint64_t len=0;
@@ -118,7 +123,9 @@ struct Striped {
             }
             r.device=gpu.data.ptr+base+l*slice;
             r.entries.aging=r.host.aging=aging;
+            r.entries.decayPeriod=r.host.decayPeriod=int(decay);
             r.entries.slots.resize(std::min<uint64_t>(N,slice/r.bytes));
+            ++r.entries.mutations;
             require(r.entries.size()>=K,"stripe cache too small");
         }
         // An IQ2_XS layer can use larger blocks than its neighbours.
@@ -131,10 +138,14 @@ struct Striped {
         bool encoderCache=ramMiB==0&&qalt_os::env_str("TC_SPARK_ENCODER_CACHE")=="1";
         fillEmpty=encoderCache||(ramMiB==0&&qalt_os::env_str("TC_SPARK_FILL_EMPTY")=="1");
         std::array<size_t,L> quota{};
+        size_t encLayers=decodeCache&&qalt_os::env_str("TC_SPARK_CED_ENCODER_LAYERS")!="21"
+            ?size_t(EncoderLayers-1):size_t(EncoderLayers);
+        size_t encCap=opt("TC_SPARK_ENCODER_CAP",decodeCache?320u:unsigned(N));
+        require(encCap>=size_t(U)&&encCap<=size_t(N),"bad encoder cache cap");
         if(encoderCache){
             std::array<uint64_t,L> sizes{};
             for(int l=0;l<L;l++)sizes[l]=layers[l].bytes;
-            encoderCache=encoderFirst(sizes,availableBytes,EncoderLayers,U,N,quota);
+            encoderCache=encoderFirst(sizes,availableBytes,encLayers,U,N,quota,encCap);
             if(!encoderCache)std::fprintf(stderr,"encoder_cache=fallback\n");
         }
         if(encoderCache){
@@ -146,7 +157,8 @@ struct Striped {
                 auto& r=layers[l];
                 r.device=ptr;ptr+=quota[l]*r.bytes;
                 r.entries.slots.resize(quota[l]);
-                (l<EncoderLayers?encoder:decoder)+=quota[l];
+                ++r.entries.mutations;
+                (size_t(l)<encLayers?encoder:decoder)+=quota[l];
             }
             require(ptr<=end,"encoder cache exceeds the expert pool");
             std::fprintf(stderr,"encoder_slots=%zu decoder_slots=%zu unused_mib=%zu\n",
@@ -165,6 +177,7 @@ struct Striped {
                 }
                 r.device=ptr;ptr+=count*r.bytes;
                 r.entries.slots.resize(count);
+                ++r.entries.mutations;
             }
             size_t routed=0;
             for(auto& r:layers)routed+=r.entries.size();
@@ -217,8 +230,17 @@ struct Striped {
     Byte* buffer(){return (Byte*)((uintptr_t(stage->ptr)+4095)&~uintptr_t(4095));}
     Byte* reserveSlot(Layer& r,int id,int lane,uint64_t epoch,TwinResult& result,int extra=-1){
         // Remember one previous miss. Once full, protect the resident set
-        // against one-offs. A second miss admits the expert normally.
-        bool bypass=streaming&&bypassed<K&&!r.seen[id]&&r.entries.slots.back().id>=0;
+        // against one-offs. Under TinyLFU, also require the challenger to match
+        // the victim's decayed frequency before evicting a resident expert.
+        bool bypass=false;
+        if(extra<0&&streaming&&bypassed<K){
+            if(tinyLfu){
+                int victimFreq=r.entries.peekVictimFreq(epoch);
+                bypass=victimFreq>0&&!r.seen[id];
+            }else{
+                bypass=!r.seen[id]&&r.entries.slots.back().id>=0;
+            }
+        }
         r.seen[id]=bypass;
         Byte* target;
         if(extra>=0){
@@ -297,6 +319,7 @@ struct Striped {
             int i=r.entries.touch(ids[e],epoch);
             int h=r.host.touch(ids[e],epoch);
             if(i<0){
+                if(tinyLfu)r.entries.noteAccess(ids[e]);
                 miss[e]=true;
                 if(h>=0){incoming[e]=r.cpuPtr(h);result.ram_hits+=3;}
 

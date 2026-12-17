@@ -276,8 +276,9 @@ struct LayerPrefill {
         bool dynamic=pool.policy.floor<K;
         if(dynamic&&!mask)pool.policy.select(layer,reply,n);
         if(dynamic&&!mask)check(cudaMemcpyAsync(packed,reply,n*sizeof(Route),cudaMemcpyHostToDevice,s));
-        // Long prompts stream misses through the ring without aging decode LFU.
-        bool preserve=t.turbo&&n>=64;
+        // Long prompts (and short suffixes when TinyLFU decode cache protection
+        // is active) stream misses through the ring without aging decode LFU.
+        bool preserve=t.turbo&&(n>=64||pool.tinyLfu);
         if(!preserve)layer.begin();
         std::array<Job,N> jobs{};
         std::vector<Job*> hot,ram,cold;
@@ -362,6 +363,7 @@ struct LayerPrefill {
             // upload in place. Residents keep their slot, age and count. Skip
             // zero-SSD budgets, where a seeded layer would turn on the mask.
             if(pool.fillEmpty&&!zero)admitEmpty(v,cold,[&](Job& job){
+                layer.seen[job.id]=false;
                 job.device=v.put(job.id,epoch,&reports[job.tiles[0].pos[0]*L+l]);
             });
         }

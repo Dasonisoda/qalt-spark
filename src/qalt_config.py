@@ -69,6 +69,10 @@ def load(path=ROOT / "qalt.json"):
         "expert_rank": "models/hot_experts_general.bin",
     })
     cfg["hooks"] = {}
+    cfg.setdefault("reasoning_loop", "conclude")
+    cfg.setdefault("presence_penalty", 0.0)
+    cfg.setdefault("frequency_penalty", 0.0)
+    cfg.setdefault("repetition_penalty", 1.0)
     if path.is_file():
         local = json.loads(path.read_text("utf-8-sig"))
         if not isinstance(local, dict) or local.keys() - cfg.keys() - {"toolchain", "rust_bin", "default_model"}:
@@ -154,7 +158,11 @@ def load(path=ROOT / "qalt.json"):
             math.isfinite(idle) and idle >= 0 and
             type(cfg["vram_guard_mib"]) is int and cfg["vram_guard_mib"] >= 0 and
             cfg["preset"] in ("fast", "balanced", "exact") and
-            cfg["prefill_mode"] in ("vram-only", "cap16", "zero-ssd", "full")):
+            cfg["prefill_mode"] in ("vram-only", "cap16", "zero-ssd", "full") and
+            cfg.get("reasoning_loop", "conclude") in ("off", "stop", "conclude") and
+            type(cfg.get("presence_penalty", 0.0)) in (int, float) and -2 <= cfg.get("presence_penalty", 0.0) <= 2 and
+            type(cfg.get("frequency_penalty", 0.0)) in (int, float) and -2 <= cfg.get("frequency_penalty", 0.0) <= 2 and
+            type(cfg.get("repetition_penalty", 1.0)) in (int, float) and 0.5 <= cfg.get("repetition_penalty", 1.0) <= 2.0):
         raise ValueError("invalid qalt.json server setting")
     cfg["drives"] = letters(cfg["drives"])
     return cfg

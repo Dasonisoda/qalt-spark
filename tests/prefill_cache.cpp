@@ -155,10 +155,40 @@ static void admission(){
     ExpertTier<N> absent;
     EXPECT(admitEmpty(absent,pointers(few),[](Job&){throw std::runtime_error("no slots");})==0);
 }
+static void decodeCachePolicy(){
+    // Layer-20 FFN reallocation (encLayers=20) and default 320 encoder cap (~285 decoder slots/layer).
+    Slots s20{},s320{};
+    EXPECT(encoderFirst(production(),productionPool,20,U,N,s20));
+    EXPECT(s20[0]==N&&s20[19]==N&&s20[20]>218);
+    EXPECT(encoderFirst(production(),productionPool,20,U,N,s320,320));
+    EXPECT(s320[0]==320&&s320[19]==320&&s320[20]>=284);
+    // Invalid encoderMost bounds must be rejected without touching slots.
+    Slots untouched{};
+    for(auto& x:untouched)x=9;
+    EXPECT(!encoderFirst(production(),productionPool,20,U,N,untouched,U-1)&&untouched[0]==9);
+    EXPECT(!encoderFirst(production(),productionPool,20,U,N,untouched,N+1)&&untouched[0]==9);
+
+    // 512-visit LFU decay preserves single-touch frequency across 32..511 visits.
+    ExpertTier<N> tier;
+    tier.aging=true;
+    tier.decayPeriod=512;
+    tier.slots.resize(2);
+    uint64_t m0=tier.mutations;
+    tier.put(5,1);
+    tier.put(6,2);
+    EXPECT(tier.mutations==m0+2);
+    tier.touch(5,3);
+    for(int v=0;v<200;v++)tier.begin();
+    EXPECT(tier.freq[5]==1&&tier.peekVictimFreq(205)==0);
+    tier.noteAccess(42);
+    tier.noteAccess(42);
+    EXPECT(tier.freq[42]==2);
+}
 int main(){
     try{
         layout();
         admission();
+        decodeCachePolicy();
         std::cout<<"expert layout and empty-slot admission PASS\n";
     }catch(const std::exception& e){std::cerr<<e.what()<<"\n";return 1;}
 }

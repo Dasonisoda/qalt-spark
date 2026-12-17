@@ -11,7 +11,7 @@
 
 [`kea9997/QALT`](https://github.com/kea9997/QALT)를 Linux `aarch64` / **NVIDIA DGX Spark (GB10, `sm_121a`)** 환경으로 포팅하고 최적화한 추론 엔진입니다.
 
-PyTorch 없이 **DGX Spark 한 대(128 GB 통합 메모리, 단일 NVMe)**에서 **223 GB `DeepSeek-V4.1-Flash-1214`**(`IQ2_XXS-Engram-Q3_K`) 모델을 **1M (`1,048,576`) 컨텍스트**, 장문 프리필 **~1,044–1,453 tok/s**, 디코드 **~18–20.7 tok/s** 속도로 실행합니다.
+PyTorch 없이 **DGX Spark 한 대(128 GB 통합 메모리, 단일 NVMe)**에서 **223 GB `DeepSeek-V4.1-Flash-1214`**(`IQ2_XXS-Engram-Q3_K`) 모델을 **1M (`1,048,576`) 컨텍스트**, 장문 프리필 **~1,044–1,453 tok/s**, 디코드 **~19.5–21.7 tok/s** 속도로 실행합니다.
 
 [프로젝트 개요](#프로젝트-개요) · [실측 성능](#dgx-spark-실측-성능) · [설치 방법](#설치-방법) · [서버 실행 및 로딩](#서버-실행-및-모델-로딩) · [클라이언트 연결](#클라이언트-및-에이전트-연결) · [삭제 방법](#삭제-및-정리-방법)
 
@@ -25,7 +25,7 @@ PyTorch 없이 **DGX Spark 한 대(128 GB 통합 메모리, 단일 NVMe)**에서
   - **INT8 텐서 코어 전문가·인덱서** (`src/spark_expert_i8.cuh`, `src/spark_index_i8.cuh`): 압축된 IQ 가중치를 LPDDR에 FP16으로 풀지 않고 INT8 텐서 코어로 직접 곱합니다.
   - **CED 프리필 및 인코더 캐시**: 보호된 꼬리 구간 이전의 21~39번 레이어 연산을 생략하고, 프리필 중 읽은 전문가를 빈 GPU 슬롯에 유지합니다.
   - **연산 결합 및 Engram 64 동시 읽기** (`src/spark_fused.cuh`): 혼합·정규화·회전 연산을 하나로 합치고 4 KiB 무작위 Engram 읽기를 GPU 연산과 겹칩니다.
-- **GB10 디코드 최적화 (`server-fast`)**: 무손실 F32→BF16 라우터 압축, Q5_K 전용 커널, 공유 메모리 KV 타일 디코드 어텐션, 장문 컴팩트 인덱서, 가드된 부분 top-p 샘플링을 적용해 검증된 평가 스트림에서 로짓과 최상위 토큰을 100% 일치시키며 처리량을 높입니다.
+- **GB10 디코드 최적화 (`server-fast`)**: 무손실 F32→BF16 라우터 압축, Q5_K 전용 커널, 공유 메모리 KV 타일 디코드 어텐션, 장문 컴팩트 인덱서, GPU 측 로짓 페널티 및 멀티 SM `FP64` top-p 샘플링(`src/spark_sample.cuh`), 스텝 간 1번 레이어 선행 프리페치를 결합한 262K 4-way 무삭제 Engram 캐시(`src/engram.hpp`), 디코더 전문가 슬롯 재배분(`5,655` 디코더 슬롯 / `6,400` 인코더 슬롯)을 적용해 검증 스트림에서 로짓을 100% 일치시키며 처리량을 높입니다.
 - **Linux 네이티브 코어**: POSIX `O_DIRECT`/`pread` 비동기 디스크 I/O (`src/async_disk.hpp`), ARM64 NEON + DotProd CPU 워커 (`src/worker.cpp`), `/proc/meminfo` 기반 통합 메모리 버짓 계산을 제공합니다.
 - **듀얼 네이티브 API + 웹 대시보드**: OpenAI (`/v1/chat/completions`)와 Anthropic (`/v1/messages`) API, 스트리밍, 병렬 도구 호출, 유휴 시 자동 언로드(대기 모드), KV 디스크 스냅샷을 지원합니다.
 - **단일 바이너리(`libv5090_core.so`)로 세 아키텍처 지원**: `deepseek41` (`DeepSeek-V4.1-Flash-1214`, DGX Spark 실기 검증·최적화 완료), `generic_gguf` (Llama·Qwen2/3/3.5/4, DGX Spark 스모크 테스트 완료), `qwen_moe` (`Qwen3.8-Flash-Next`, Linux 통합 메모리·ARM64 NEON 포팅 및 빌드 포함 / DGX Spark 실모델 벤치마크는 미실시).
@@ -56,7 +56,9 @@ PyTorch 없이 **DGX Spark 한 대(128 GB 통합 메모리, 단일 NVMe)**에서
 | 워크로드 | 출력 | 디코드 속도 | TTFT | VRAM 적중률 | 비고 |
 |---|---:|---:|---:|---:|---|
 | **한국어 기술 설명** (`t=0.0`) | 512 tok | **20.87 tok/s** | 0.72초 | **99.83%** | |
-| **Python 코드 생성** (`t=0.0`) | 512 tok | **20.96 tok/s** | 0.63초 | **99.54%** | Prompt Lookup 45.2% |
+| **Python 코드 생성** (`t=0.0`) | 512 tok | **21.70 tok/s** | 0.59초 | **99.90%** | GPU 샘플링 (`src/spark_sample.cuh`) |
+| **Python 코드 + 페널티** (`t=0.0, presence=0.6`) | 512 tok | **21.45–21.62 tok/s** | 0.59초 | **99.96%** | D2H 로짓 복사 제거 (CPU 페널티 대비 `+16%`) |
+| **Python 샘플링 + 페널티** (`t=0.6, top_p=0.95, pen=0.6`) | 512 tok | **21.11–21.17 tok/s** | 0.59초 | **99.95%** | 멀티 SM `FP64` GPU top-p (CPU 대비 `+21%`) |
 | **수학 풀이** (`t=0.0`) | 512 tok | **20.86 tok/s** | 0.97초 | **99.53%** | Prompt Lookup 43.6% |
 | **한국어 설명 샘플링** (`t=0.4`) | 512 tok | **20.80 tok/s** | 0.53초 | **99.83%** | 부분 Top-p 적용 |
 | **128K 장문 문맥 디코드** (`130,935` ctx) | 384 tok | **19.48 tok/s** | 1.17초 | **99.85%** | 128K 숫자 회수 PASS |

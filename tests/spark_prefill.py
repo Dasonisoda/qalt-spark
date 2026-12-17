@@ -104,6 +104,29 @@ class Prefill(unittest.TestCase):
             self.assertEqual(len(keys), 8)
             self.assertNotIn("TC_", plain)
 
+    def test_decode_optimization_flags_and_policy(self):
+        with patch.object(server.text, "cublas_dir", return_value=Path(".")):
+            a, env = server.options([
+                "--tc-prefill", "--no-prewarm-ram", "--spark-ced", "--spark-encoder-cache",
+                "--spark-gpu-sample", "--spark-engram-cache", "--spark-decode-cache",
+                "--spark-encoder-cap", "348", "--spark-lfu-decay", "512", "--spark-gpu-dispatch",
+            ])
+        self.assertEqual(env["QALT_SPARK_GPU_SAMPLE"], "1")
+        self.assertEqual(env["TC_SPARK_ENGRAM_CACHE"], "1")
+        self.assertEqual(env["TC_SPARK_DECODE_CACHE"], "1")
+        self.assertEqual(env["TC_SPARK_ENCODER_CAP"], "348")
+        self.assertEqual(env["TC_LFU_DECAY"], "512")
+        self.assertEqual(env["TC_SPARK_GPU_DISPATCH"], "1")
+
+        e = self.engine
+        base = e.policy
+        e.args.spark_decode_cache = True
+        with patch.dict(os.environ, {"TC_SPARK_ENCODER_CAP": "348", "TC_LFU_DECAY": "512"}, clear=False):
+            changed = e.policy
+        self.assertNotEqual(base, changed)
+        self.assertIn("cap=348", changed)
+        self.assertIn("lfu=512", changed)
+
 
 if __name__ == "__main__":
     unittest.main()

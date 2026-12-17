@@ -533,6 +533,16 @@ extern "C" int qalt_verify(ArchRunner* r,const int* x,int n,float* logits,int* c
         return 0;
     });
 }
+extern "C" int qalt_verify_sample(ArchRunner* r,const int* x,int n,double temp,double top_p,
+                                  const double* u_rand,const QaltPenalties* penalties,
+                                  int* emitted,int* matched,int* u_consumed){
+    return invokeRunner(r,[&]{
+        require(x&&emitted&&matched&&n>=1&&n<=8,"invalid sample verification window");
+        if(auto ds=dynamic_cast<arch_deepseek41*>(r))
+            return ds->verifySample(x,n,temp,top_p,u_rand,penalties,emitted,matched,u_consumed);
+        return -2;
+    });
+}
 extern "C" int qalt_accept(ArchRunner* r,int n){
     return invokeRunner(r,[&]{
         if(auto ds=dynamic_cast<arch_deepseek41*>(r))return ds->commit(n);

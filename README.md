@@ -11,7 +11,7 @@
 
 Linux `aarch64` / **NVIDIA DGX Spark (GB10, `sm_121a`)** port and optimization of [`kea9997/QALT`](https://github.com/kea9997/QALT).
 
-Run the **223 GB `DeepSeek-V4.1-Flash-1214`** MoE model (`IQ2_XXS-Engram-Q3_K`) on a **single DGX Spark (128 GB unified memory, single NVMe)** with **1M (`1,048,576`) context**, **~1,044–1,453 tok/s** long-prompt prefill, and **~18–20.7 tok/s** decode — with no PyTorch runtime dependency.
+Run the **223 GB `DeepSeek-V4.1-Flash-1214`** MoE model (`IQ2_XXS-Engram-Q3_K`) on a **single DGX Spark (128 GB unified memory, single NVMe)** with **1M (`1,048,576`) context**, **~1,044–1,453 tok/s** long-prompt prefill, and **~19.5–21.7 tok/s** decode — with no PyTorch runtime dependency.
 
 [Overview](#overview) · [Benchmarks](#benchmarks-on-dgx-spark) · [Installation](#installation) · [Running the Server](#running-and-loading-the-server) · [Connect Clients](#connect-clients--agents) · [Uninstall](#uninstall--cleanup)
 
@@ -25,7 +25,7 @@ Upstream [QALT](https://github.com/kea9997/QALT) is a Windows x64 3-tier CUDA Mo
   - **INT8 Tensor Core Experts & Indexer** (`src/spark_expert_i8.cuh`, `src/spark_index_i8.cuh`): multiplies packed IQ experts directly on GB10 INT8 Tensor Cores without expanding weights to FP16 in LPDDR.
   - **CED Prefill & Encoder Cache**: skips layers 21–39 before the protected prompt tail and retains prefill experts in unused unified pool slots.
   - **Fused Norm/Mix & 64 In-Flight Engram Reads** (`src/spark_fused.cuh`): fuses mixing/normalization/rotation and overlaps 4 KiB random Engram reads with GPU compute.
-- **GB10 Decode Optimizations (`server-fast`)**: Lossless F32→BF16 router compaction, specialized Q5_K dense kernels, shared-KV tile decode attention, compact long-context indexer, and guarded partial top-p sampling — bit-identical top-1 tokens and logits across verified evaluation streams.
+- **GB10 Decode Optimizations (`server-fast`)**: Lossless F32→BF16 router compaction, specialized Q5_K dense kernels, shared-KV tile decode attention, compact long-context indexer, GPU-side logit penalties & multi-SM `FP64` top-p sampling (`src/spark_sample.cuh`), persistent 262K 4-way Engram cache with cross-step early Layer-1 prefetch (`src/engram.hpp`), and rebalanced decoder expert cache quotas (`5,655` decoder slots / `6,400` encoder slots) — bit-identical logits across verified evaluation streams.
 - **Portable Linux Core**: POSIX `O_DIRECT`/`pread` async disk I/O (`src/async_disk.hpp`), ARM64 NEON + DotProd CPU worker (`src/worker.cpp`), and `/proc/meminfo` unified-memory budgeting.
 - **Dual Native APIs + Web Dashboard**: OpenAI (`/v1/chat/completions`), Anthropic (`/v1/messages`), streaming, parallel tool calls, automatic idle unload to standby (`0 MiB` model memory), and KV disk snapshots.
 - **Three Architectures in One Binary (`libv5090_core.so`)**: `deepseek41` (`DeepSeek-V4.1-Flash-1214`, fully verified and tuned on DGX Spark), `generic_gguf` (Llama, Qwen2/3/3.5/4, smoke-tested on DGX Spark), and `qwen_moe` (`Qwen3.8-Flash-Next`, compiled & ported to Linux unified memory / ARM64 NEON; not yet end-to-end benchmarked on DGX Spark).
@@ -56,7 +56,9 @@ Measured on a single **NVIDIA DGX Spark** (GB10, `sm_121a`, 128 GB unified memor
 | Workload | Output | Decode Throughput | TTFT | VRAM Hit Rate | Notes |
 |---|---:|---:|---:|---:|---|
 | **Korean Technical Prose** (`t=0.0`) | 512 tok | **20.87 tok/s** | 0.72 s | **99.83%** | |
-| **Python Code Generation** (`t=0.0`) | 512 tok | **20.96 tok/s** | 0.63 s | **99.54%** | Prompt Lookup 45.2% |
+| **Python Code Generation** (`t=0.0`) | 512 tok | **21.70 tok/s** | 0.59 s | **99.90%** | GPU sampling (`src/spark_sample.cuh`) |
+| **Python Code + Penalty** (`t=0.0, presence=0.6`) | 512 tok | **21.45–21.62 tok/s** | 0.59 s | **99.96%** | Zero D2H logits copy (`+16%` vs CPU penalty) |
+| **Python Sampling + Penalty** (`t=0.6, top_p=0.95, pen=0.6`) | 512 tok | **21.11–21.17 tok/s** | 0.59 s | **99.95%** | Multi-SM `FP64` GPU top-p (`+21%` vs CPU) |
 | **Math Reasoning** (`t=0.0`) | 512 tok | **20.86 tok/s** | 0.97 s | **99.53%** | Prompt Lookup 43.6% |
 | **Korean Sampling** (`t=0.4`) | 512 tok | **20.80 tok/s** | 0.53 s | **99.83%** | Guarded partial top-p |
 | **128K-Context Decode** (`130,935` ctx) | 384 tok | **19.48 tok/s** | 1.17 s | **99.85%** | 128K needle recall PASS |

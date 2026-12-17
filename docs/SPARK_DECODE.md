@@ -103,3 +103,32 @@ QALT_SPARK_TOP_P=1 .venv/bin/python tests/decode_eval.py "$CORPUS" --output runs
 ```
 
 개별 경로는 `server-prefill` 뒤에 `--spark-router`, `--spark-q5`, `--spark-compact-index`, `--spark-attn`을 선택해 시험할 수 있다. `tests/decode_router.cpp`, `tests/decode_q5.cu`, `tests/decode_attention.cu`, `tests/prefill_index.cu`, `tests/decode_sampling.py`는 모델 없이 동작한다.
+
+---
+
+## 2차 디코드 및 캐시·샘플링 최적화 (2026-12-17)
+
+`server-fast` 기본 경로에 GPU 측 페널티·샘플링(`--spark-gpu-sample`), 262K 4-way 비초기화 Engram 캐시와 스텝 간 선행 프리페치(`--spark-engram-cache`), 디코더 전문가 슬롯 재배분(`--spark-decode-cache`)을 통합했다.
+
+### 추가한 최적화
+
+- **GPU 측 로짓 페널티 + 멀티 SM `FP64` 샘플링 (`src/spark_sample.cuh`, `--spark-gpu-sample`)**:
+  `presence_penalty`·`frequency_penalty`·`repetition_penalty`나 `temperature > 0`이 켜질 때마다 매 스텝 `count × 517 KB` FP32 로짓을 호스트로 복사하고 Python/NumPy `float64` 배열에서 소프트맥스·`top_p`·추측 기각 재샘플링을 수행하던 병목을 제거했다(`qalt_verify_sample`). 256타일 리덕션과 `FP64` 지수 합산, 상위 2,048개 후보 추출 및 잔여 질량 직접 합산으로 `1 - p_draft` 정밀도 손실 없이 동작한다(`T=0.4, top_p=0.95` 기준 `1.42~9.13 ms` → 중앙값 **`416 µs`**, `n=1, top_p=1.0` **`68 µs`**).
+- **262K 4-Way 무삭제 Engram 캐시 + 스텝 간 L1 선행 프리페치 (`src/engram.hpp`, `src/decoder.cuh`, `--spark-engram-cache`)**:
+  57,344개 도달 시나 세션 `reset()` 시마다 테이블 전체를 비우던 64K 선형 탐사 캐시를 `65,536 × 4`(262,144엔트리) 4-way 집합 연관 캐시로 교체했다. 또한 직전 스텝의 출력 토큰이 결정되는 즉시 다음 스텝 1번 레이어(앵커 토큰)의 4 KiB Engram NVMe 읽기를 선행 발사하고, 15번 레이어 읽기는 1번 레이어 수집 직후로 분리해 0번 레이어 직후 발생하던 NVMe 큐 경쟁과 GPU 유휴 구간을 줄였다.
+- **인코더 상한 재배분(`320`/레이어) 및 식은 슬롯(`freq=0`) 즉시 수용 (`src/stripes.hpp`, `src/layer_prefill.cuh`, `--spark-decode-cache`)**:
+  CED 프리필의 인코더 전용 청크가 건너뛰는 20번 레이어 FFN 예산을 디코더 풀로 돌리고, `0~19`번 인코더 레이어 상한을 `320/384`(`6,400`슬롯)로 조절해 `20~39`번 디코더 레이어 상주 슬롯을 **`4,127`개(`217`/레이어) → `5,655`개(`283`/레이어, `+1,528`개)**로 늘렸다(`--spark-encoder-cap N`으로 조정 가능). 짧은 프롬프트(`< 64`토큰)에서도 디코드 LFU 통계를 보존하며, 노화된 `freq=0` 슬롯이 있을 때는 첫 미스에서 바로 수용해 주제 전환 시 중복 NVMe 읽기를 막는다.
+- **1-레이어 파이프라인 GPU 디스패치 실험 (`src/spark_dispatch.cuh`, `--spark-gpu-dispatch`, 선택 옵션)**:
+  라우터 선택·캐시 조회·MoE CUDA Graph·미스 스냅샷 롤백까지 GPU에서 수행하는 경로를 구현해 전체 어휘 로짓 SHA-256 비트 일치를 검증했다. 다만 GB10의 NVLink-C2C 통합 메모리에서는 호스트 라우팅(`~12~15 µs`)이 이미 공유 전문가(`~101 µs`) 실행 아래 완전히 숨고 `__grid_constant__`로 가지치기된 정확한 CTA 수만 띄우는 기존 `Window::run`이 고정 폭 장치 디스패치보다 스텝당 약 `2 ms` 빨라 기본값에서는 끄고 선택 플래그로 유지했다.
+
+### 단일 DGX Spark 실측 전/후 비교 (512토큰 생성, 1M 컨텍스트 할당)
+
+| 워크로드 (`preset=fast`, `gpu_mib=100352`) | 적용 전 (`tok/s` · `ms/step`) | 적용 후 (`tok/s` · `ms/step`) | 향상률 | 적용 후 SM 사용률 (` 중앙값` / 범위) 및 NVMe 읽기 |
+|---|---:|---:|---:|---|
+| **Python 코딩 (`T=0.0, pen=0.0`, 웜업)** | `18.08 ~ 19.80` (`57.4 ~ 52.0 ms`) | **`21.70 tok/s`** (`48.74 ms`) | **`+9.6 ~ +20.0%`** | `sm` 중앙값 **`92%`** (`[86, 94]%`, `54.1 W`) |
+| **Python 코딩 (`T=0.0, presence_penalty=0.6`)** | `18.53` (`55.94 ms`, 읽기 `1,266 MB`) | **`21.45 ~ 21.62 tok/s`** (`48.22 ms`) | **`+15.8 ~ +16.7%`** | `sm` 중앙값 **`94%`** (`[91, 94]%`, 읽기 **`433 MB`**, `-65.8%`, `55.2 W`) |
+| **Python 코딩 (`T=0.6, top_p=0.95, pen=0.6`)** | `17.49` (`59.40 ms`, 읽기 `1,000 MB`) | **`21.11 ~ 21.17 tok/s`** (`48.70 ms`) | **`+20.7 ~ +21.1%`** | `sm` 중앙값 **`93%`** (`[87, 94]%`, 읽기 **`614 MB`**, `-38.7%`, `55.3 W`) |
+| **주제 전환 첫 턴 (코딩 → 한국어 기술 설명)** | `20.04` (읽기 `6,975 MB`, `sm` 최저 `73%`) | **`20.52 tok/s`** (`50.01 ms`) | NVMe 읽기 **`-44.8%`** | 읽기 **`3,852 MB`**, 후속 턴 **`20.96 tok/s`** (`sm` 중앙값 `92%`) |
+
+- **비트 단위 정확도 검증 (`tests/verify_spark_decode.py`, `tests/spark_sample.cu`, `tests/spark_dispatch.cu`)**:
+  223 GB 실모델에서 단일 토큰 160스텝(`af65989419d80acc91a940ff12d1734d9d76c2e35bd95f5b75f8a0a2ec8fc69a`)과 다중 폭(`2, 3, 5, 8`) 부분 커밋 추측 검증(`d1b7ff135ad7dea1b28b81bc7731111f5c80122fcfc24e1f8cca00c53be33a9f`)의 전체 어휘 로짓 SHA-256·PPL(`3.44019960932971`)이 100% 일치했고, `compute-sanitizer`(`memcheck`, `synccheck`) 오류는 `0`건이었다.

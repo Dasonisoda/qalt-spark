@@ -104,21 +104,37 @@ def reject_sample(p, q, token):
     return False, draw(residual / residual.sum())
 
 
+class QaltPenalties(c.Structure):
+    _fields_ = [
+        ("ids", c.c_void_p),
+        ("counts", c.c_void_p),
+        ("count", c.c_int),
+        ("new_draft_mask", c.c_uint32),
+        ("presence", c.c_double),
+        ("frequency", c.c_double),
+        ("repetition", c.c_double),
+    ]
+
+
 class Speculator:
-    def __init__(self, engine, ids, cfg, temp=0, top_p=1):
+    def __init__(self, engine, ids, cfg, temp=0, top_p=1, penalties=None):
         self.lib, self.ptr, self.check = engine.lib, engine.ptr, engine.check
         self.cap = cfg.get("spec_max", 7)
         self.limit = cfg.get("mtp_max", 4)
         self.threshold = cfg.get("spec_min_p", .45)
         self.lookup = Lookup(ids) if cfg.get("prompt_lookup", False) else None
         self.temp, self.top_p = temp, top_p
+        self.penalties = penalties
+        self.need_logits = bool(temp or (penalties is not None and penalties.active))
         self.hits = c.c_uint64()
         self.routes = c.c_uint64()
         self.mtp = self.status() > 0 and self.limit > 0
         self.start = self.hits.value, self.routes.value
         self.vocab = getattr(engine, "draft_vocab", None)
         self.scores = np.empty(len(self.vocab), np.float32) if (self.mtp and temp and self.vocab is not None) else None
-        self.logits = np.empty((8, len(engine.logits)), np.float32) if temp else None
+        self.logits = np.empty((8, len(engine.logits)), np.float32) if self.need_logits else None
+        self.gpu_sample = (os.environ.get("QALT_SPARK_GPU_SAMPLE") == "1"
+                           and hasattr(self.lib, "qalt_verify_sample"))
         self.drafts = self.accepted = self.steps = self.emitted = 0
         self.lookup_n = self.mtp_calls = 0
 
@@ -153,26 +169,70 @@ class Speculator:
                     qs.append(None)
                     draft.append(t)
         n = 1 + len(draft)
-        choices = (c.c_int * n)()
         inputs = (c.c_int * n)(token, *draft)
+        pen = self.penalties if (self.penalties is not None and self.penalties.active) else None
+        if self.gpu_sample and self.need_logits and all(q is None for q in qs):
+            u = np.ascontiguousarray(np.random.random(n), dtype=np.float64) if self.temp else None
+            c_pen = None
+            pen_ids = pen_cnts = None
+            if pen is not None:
+                pen_ids, pen_cnts, pen_n, mask = pen.export_arrays(draft)
+                c_pen = QaltPenalties(
+                    pen_ids.ctypes.data if pen_n else None,
+                    pen_cnts.ctypes.data if pen_n else None,
+                    pen_n,
+                    mask,
+                    pen.presence,
+                    pen.frequency,
+                    pen.repetition,
+                )
+            emitted = (c.c_int * n)()
+            matched = c.c_int()
+            consumed = c.c_int()
+            rc = self.lib.qalt_verify_sample(
+                self.ptr, inputs, n, c.c_double(self.temp), c.c_double(self.top_p),
+                u.ctypes.data if u is not None else None,
+                c.byref(c_pen) if c_pen is not None else None,
+                emitted, c.byref(matched), c.byref(consumed))
+            if rc == -2:
+                self.gpu_sample = False
+            else:
+                self.check(rc >= 1)
+                self.steps += 1
+                self.drafts += len(draft)
+                if self.from_lookup:
+                    self.lookup_n += len(draft)
+                self.proposed = len(draft)
+                self.matched = matched.value
+                return [emitted[i] for i in range(rc)]
+        choices = (c.c_int * n)()
         self.check(self.lib.qalt_verify(self.ptr, inputs, n,
-                   self.logits.ctypes.data if self.temp else None, choices) == 0)
+                   self.logits.ctypes.data if self.need_logits else None, choices) == 0)
         self.steps += 1
         self.drafts += len(draft)
         if self.from_lookup:
             self.lookup_n += len(draft)
         self.proposed = len(draft)
         for i, t in enumerate(draft):
-            if self.temp:
-                p = distribution(self.logits[i], self.temp, self.top_p)
-                ok, result = reject_sample(p, qs[i], t)
+            if self.need_logits:
+                scores = pen.apply(self.logits[i], draft[:i]) if pen else self.logits[i]
+                if self.temp:
+                    p = distribution(scores, self.temp, self.top_p)
+                    ok, result = reject_sample(p, qs[i], t)
+                else:
+                    best = int(scores.argmax())
+                    ok, result = (best == t), best
             else:
                 ok, result = choices[i] == t, choices[i]
             if not ok:
                 self.matched = i
                 return draft[:i] + [result]
         self.matched = len(draft)
-        bonus = draw(distribution(self.logits[n-1], self.temp, self.top_p)) if self.temp else choices[n-1]
+        if self.need_logits:
+            scores = pen.apply(self.logits[n-1], draft) if pen else self.logits[n-1]
+            bonus = draw(distribution(scores, self.temp, self.top_p)) if self.temp else int(scores.argmax())
+        else:
+            bonus = choices[n-1]
         return draft + [bonus]
 
     def commit(self, emitted):

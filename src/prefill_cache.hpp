@@ -16,26 +16,27 @@ constexpr int EncoderLayers=21;
 // Returns false and leaves `slots` alone when the reserve does not fit.
 template<size_t Layers>
 constexpr bool encoderFirst(const std::array<uint64_t,Layers>& bytes,uint64_t budget,size_t encoder,
-                            size_t least,size_t most,std::array<size_t,Layers>& slots){
+                            size_t least,size_t most,std::array<size_t,Layers>& slots,size_t encoderMost=0){
+    size_t firstCap=encoderMost?encoderMost:most;
     uint64_t cycle=0;
     for(auto size:bytes)cycle+=size;
-    if(!cycle||encoder>Layers||least>most||budget/cycle<least)return false;
+    if(!cycle||encoder>Layers||least>firstCap||firstCap>most||budget/cycle<least)return false;
     budget-=least*cycle;
     for(auto& n:slots)n=least;
-    auto raise=[&](size_t first,size_t last){
+    auto raise=[&](size_t first,size_t last,size_t cap){
         uint64_t group=0;
         for(size_t l=first;l<last;l++)group+=bytes[l];
-        if(!group)return;
-        auto more=size_t(std::min<uint64_t>(most-least,budget/group));
+        if(!group||cap<=least)return;
+        auto more=size_t(std::min<uint64_t>(cap-least,budget/group));
         budget-=more*group;
         // Less than one full round is left unless the group is already full.
         for(size_t l=first;l<last;l++){
             slots[l]+=more;
-            if(slots[l]<most&&bytes[l]<=budget){++slots[l];budget-=bytes[l];}
+            if(slots[l]<cap&&bytes[l]<=budget){++slots[l];budget-=bytes[l];}
         }
     };
-    raise(0,encoder);
-    raise(encoder,Layers);
+    raise(0,encoder,firstCap);
+    raise(encoder,Layers,most);
     return true;
 }
 

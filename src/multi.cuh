@@ -211,6 +211,7 @@ struct Window {
             // after slot reservation. Only commit() trains the decode LFU.
             bool tentative=t.turbo&&r.job.pos[0]>0;
             int slot=r.slot=tentative?v.loc[r.id]:v.touch(r.id,epoch);
+            if(!tentative&&slot<0&&pool.tinyLfu)v.noteAccess(r.id);
             r.ram=tentative?h.loc[r.id]:h.touch(r.id,epoch);
             if(tentative){
                 if(slot>=0){r.gpuAge=v.slots[slot].used;v.slots[slot].used=epoch;}
