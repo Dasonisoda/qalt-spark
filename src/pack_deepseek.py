@@ -319,8 +319,8 @@ def main(args):
     for flag in ('--shards','--out-a','--out-b'):
         p.add_argument(flag,required=False,type=Path)
     p.add_argument('--single-drive',action='store_true',
-                   help='single-NVMe mode: reuse --out-a for both stripes')
-    p.add_argument('--ratio',default='61:39')
+                   help='single-NVMe mode: reuse --out-a for both stripes (defaults --ratio to 50:50)')
+    p.add_argument('--ratio',default=None)
     opts = p.parse_args(args)
     try:
         if opts.single_drive:
@@ -330,6 +330,7 @@ def main(args):
             opts.out_a = opts.out_b = single
         if not opts.shards or not opts.out_a or not opts.out_b:
             p.error('--shards, --out-a and --out-b are required (or use --single-drive)')
-        pack(opts.shards,opts.out_a,opts.out_b,list(map(int,opts.ratio.split(':'))))
+        ratio = opts.ratio if opts.ratio is not None else ('50:50' if opts.single_drive else '61:39')
+        pack(opts.shards,opts.out_a,opts.out_b,list(map(int,ratio.split(':'))))
     except (ValueError,KeyError,EOFError,OSError,struct.error) as exc:
         p.error(str(exc))
